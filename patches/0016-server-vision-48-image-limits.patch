@@ -5,41 +5,55 @@
 # Version 2.0 (see LICENSE and NOTICE). Upstream TensorFold lines remain under
 # TensorFold's original licenses (see THIRD_PARTY_NOTICES/).
 #
-# Raises the HTTP request body cap (32 MiB -> 192 MiB) and per-request encoded
-# image bytes limit (20 MiB -> 128 MiB) so multi-turn and single-turn sessions
-# with up to 48 high-resolution images are accepted cleanly.
+# Raises the per-request encoded image bytes limit (20 MiB -> 128 MiB) and
+# scopes the 192 MiB HTTP body cap strictly to chat/multimodal routes when
+# --vision is enabled (/v1/chat/completions, /v1/messages, /v1/responses,
+# /api/chat, /api/generate), leaving http_body.limit at upstream 32 MiB for
+# all other routes.
 #
 # Files:
-#   - zig/src/server/http_body.zig
+#   - zig/src/server/anthropic.zig
 #   - zig/src/server/images.zig
+#   - zig/src/server/ollama.zig
+#   - zig/src/server/openai.zig
+#   - zig/src/server/responses_request.zig
 
-diff --git a/zig/src/server/http_body.zig b/zig/src/server/http_body.zig
-index 128f4339..36e9fa84 100644
---- a/zig/src/server/http_body.zig
-+++ b/zig/src/server/http_body.zig
-@@ -5,7 +5,7 @@ const errors = @import("errors.zig");
- const Conn = @import("http_conn.zig").Conn;
- const Allocator = std.mem.Allocator;
- 
--pub const limit = 32 * 1024 * 1024;
-+pub const limit = 192 * 1024 * 1024;
- /// A body no route reads is taken only to keep the connection in step, so it gets a small cap of its own.
- pub const unread_limit = 64 * 1024;
- const metadata_limit = 65536;
+diff --git a/zig/src/server/anthropic.zig b/zig/src/server/anthropic.zig
+index 54657974..be112982 100644
+--- a/zig/src/server/anthropic.zig
++++ b/zig/src/server/anthropic.zig
+@@ -73,7 +73,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     const count = std.mem.endsWith(u8, auth.routePath(conn.path), "/count_tokens");
+     var cx: Cx = .{ .a = a };
+     const prepared = blk: {
+-        const raw = switch (http_body.read(conn, a, http_body.limit) catch return) {
++        const raw = switch (http_body.read(conn, a, @import("images.zig").chatBodyLimit(srv.info)) catch return) {
+             .ok => |b| b,
+             .refused => |m| return sendError(conn, a, m, 400),
+         };
 diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
-index d0def1b3..1a5de3bb 100644
+index d0def1b3..501912dd 100644
 --- a/zig/src/server/images.zig
 +++ b/zig/src/server/images.zig
-@@ -14,7 +14,7 @@ const Cx = errors.Cx;
+@@ -14,7 +14,16 @@ const Cx = errors.Cx;
  
  /// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
  pub const max_image_bytes = 10 << 20;
 -pub const max_request_bytes = 20 << 20;
 +pub const max_request_bytes = 128 << 20;
++/// Request body cap for chat/multimodal routes when the engine accepts images (base64 overhead on max_request_bytes + text).
++pub const body_limit = 192 << 20;
++
++/// Effective HTTP body limit for routes that accept chat messages: raises the cap to 192 MiB only when --vision is enabled.
++pub fn chatBodyLimit(info: api.Info) usize {
++    var cap: usize = @import("audio.zig").bodyLimit(info);
++    if (info.vision != null) cap = @max(cap, body_limit);
++    return cap;
++}
  const low_detail_tokens = 256;
  
  /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.
-@@ -88,9 +88,9 @@ pub const Fetch = struct {
+@@ -88,9 +97,9 @@ pub const Fetch = struct {
  pub fn sourceBytes(cx: *Cx, fetch: ?Fetch, url: []const u8, limits: ByteLimits, used: usize, deadline: std.Io.Timestamp) errors.Refused![]const u8 {
      const limit = @min(limits.each, limits.total - used);
      if (std.ascii.startsWithIgnoreCase(url, "data:")) {
@@ -51,7 +65,7 @@ index d0def1b3..1a5de3bb 100644
              return bytes;
          }
          return dataBytesOf(cx, url, limit, "image") catch |e| {
-@@ -361,9 +361,9 @@ test "data URLs decode; remote URLs are refused" {
+@@ -361,9 +370,9 @@ test "data URLs decode; remote URLs are refused" {
          try std.testing.expectError(error.Refused, sourceBytes(&cx, null, u, .{}, 0, never));
          try std.testing.expectEqualStrings("images require data URLs or public HTTPS URLs", cx.message);
      }
@@ -63,3 +77,62 @@ index d0def1b3..1a5de3bb 100644
      // a route with its own limits is told which limit it crossed
      try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{ .each = 2, .total = 32 << 20 }, 0, never));
      try std.testing.expectEqualStrings("image is empty or exceeds the encoded byte limit of 2 bytes", cx.message);
+@@ -597,3 +606,18 @@ test "video parts: counted from the request, refused past two, and the template'
+     try std.testing.expectError(error.Refused, expand(v, null, MarkText.text(), &cx, three, &[_]u32{8}, 0));
+     try std.testing.expectEqual(errors.Kind.server, cx.kind);
+ }
++
++test "chatBodyLimit raises cap to 192 MiB only when vision is enabled" {
++    const http_body = @import("http_body.zig");
++    try std.testing.expectEqual(http_body.limit, chatBodyLimit(.{}));
++    try std.testing.expectEqual(@import("audio.zig").body_limit, chatBodyLimit(.{ .audio = .{ .locator = "<|audio|>" } }));
++    const dummy_prepare = struct {
++        fn f(_: *anyopaque, _: std.mem.Allocator, _: u32, _: []const api.ImagePart, _: *api.ImagePrepared) api.Error!void {
++            return;
++        }
++    }.f;
++    var dummy: u8 = 0;
++    const vis: api.Vision = .{ .ctx = &dummy, .prepare = dummy_prepare, .image_token = 1, .markers = &.{1} };
++    try std.testing.expectEqual(body_limit, chatBodyLimit(.{ .vision = vis }));
++    try std.testing.expectEqual(body_limit, chatBodyLimit(.{ .vision = vis, .audio = .{ .locator = "<|audio|>" } }));
++}
+diff --git a/zig/src/server/ollama.zig b/zig/src/server/ollama.zig
+index abef4cee..973fe039 100644
+--- a/zig/src/server/ollama.zig
++++ b/zig/src/server/ollama.zig
+@@ -264,7 +264,7 @@ pub fn generate(srv: *Server, conn: *Conn, a: Allocator) void {
+ 
+ fn serve(srv: *Server, conn: *Conn, a: Allocator, is_generate: bool) void {
+     var cx: Cx = .{ .a = a };
+-    const raw = http_body.readJson(conn, &cx) catch {
++    const raw = http_body.readJsonMax(conn, &cx, @import("images.zig").chatBodyLimit(srv.info)) catch {
+         const err = openai.errorBody(a, &cx, "messages") catch return;
+         return routes.sendValue(conn, a, cx.status(), openai.wrapError(a, err) catch return);
+     };
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 5bd15193..4a2f9815 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -52,7 +52,8 @@ pub const Out = struct {
+ pub fn post(srv: *Server, conn: *Conn, a: Allocator, is_chat: bool) void {
+     const startup_at = @import("core").startup_receipt.offset();
+     var cx: Cx = .{ .a = a };
+-    const body = http_body.readJsonMax(conn, &cx, @import("audio.zig").bodyLimit(srv.info)) catch {
++    const body_cap = if (is_chat) @import("images.zig").chatBodyLimit(srv.info) else @import("audio.zig").bodyLimit(srv.info);
++    const body = http_body.readJsonMax(conn, &cx, body_cap) catch {
+         const err = errorBody(a, &cx, if (is_chat) "messages" else "prompt") catch return;
+         return routes.sendValue(conn, a, cx.status(), wrapError(a, err) catch return);
+     };
+diff --git a/zig/src/server/responses_request.zig b/zig/src/server/responses_request.zig
+index 939ee0bf..902c29a4 100644
+--- a/zig/src/server/responses_request.zig
++++ b/zig/src/server/responses_request.zig
+@@ -16,7 +16,7 @@ pub const Request = struct { body: Value, t: translate_mod.Request };
+ 
+ /// A POST body read, held to its key's scope and translated as the chat request it runs as; null once refused.
+ pub fn request(srv: *Server, conn: *Conn, a: Allocator, cx: *Cx) ?Request {
+-    const raw = switch (http_body.read(conn, a, http_body.limit) catch return null) {
++    const raw = switch (http_body.read(conn, a, @import("images.zig").chatBodyLimit(srv.info)) catch return null) {
+         .ok => |b| b,
+         .refused => |m| return untranslated(conn, a, m),
+     };

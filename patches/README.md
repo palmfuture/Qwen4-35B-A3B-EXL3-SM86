@@ -1,6 +1,6 @@
 # TensorFold `sm_86` Patch Series (`d0a52a25`)
 
-This directory splits the Qwen4 EXL3 multi-GPU `sm_86` modifications against upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (`d0a52a25`) into **16 focused, non-overlapping topic patches** (54 files total) so each subsystem is easy to read, review, and maintain.
+This directory splits the Qwen4 EXL3 multi-GPU `sm_86` modifications against upstream [`ashhart/TensorFold`](https://github.com/ashhart/TensorFold) (`d0a52a25`) into **16 focused, non-overlapping topic patches** (57 files total) so each subsystem is easy to read, review, and maintain.
 
 `scripts/build.sh` applies all `patches/[0-9][0-9][0-9][0-9]-*.patch` files in numeric order.
 
@@ -21,7 +21,7 @@ This directory splits the Qwen4 EXL3 multi-GPU `sm_86` modifications against ups
 | [`0013-qwen4-native-thai-guard.patch`](0013-qwen4-native-thai-guard.patch) | Native ThaiGuardV2.2 CUDA logits penalty kernel and state machine | `3` | `+768 / -5` |
 | [`0014-qwen4-cuda-vision-tower.patch`](0014-qwen4-cuda-vision-tower.patch) | Qwen4 CUDA Vision tower bridge (`model.visual.*`), per-image `capPatches`, and host-backed slots (`0.95 GiB` GPU0) | `3` | `+281 / -5` |
 | [`0015-qwen4-lanes-admission-and-native-host.patch`](0015-qwen4-lanes-admission-and-native-host.patch) | Lanes adapter, kv_pool reclaim, admission control, and native HTTP host | `3` | `+383 / -50` |
-| [`0016-server-vision-48-image-limits.patch`](0016-server-vision-48-image-limits.patch) | Server HTTP body (`192 MiB`) and encoded image-bytes (`128 MiB`) caps for 48-image sessions | `2` | `+6 / -6` |
+| [`0016-server-vision-48-image-limits.patch`](0016-server-vision-48-image-limits.patch) | Route-scoped `192 MiB` chat/vision HTTP body cap (`32 MiB` default preserved) and `128 MiB` encoded image-bytes cap | `5` | `+34 / -9` |
 
 ## Manual Apply
 

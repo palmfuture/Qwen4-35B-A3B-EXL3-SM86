@@ -6,6 +6,7 @@
 #   VISION=0 PROMPT_CACHE_GIB=0 ./start.sh  4x 3060 text-only max KV pool (1.13M @ 3.5bpw / 965K @ 4.0bpw)
 #   RANKS=2 BPW=3.5 ./start.sh            2x 3060 (24 GiB VRAM), 64K ctx x par=4, 89.6K Shared Paged NVFP4 KV
 #   RANKS=2 BPW=4.0 ./start.sh            2x 3060 (24 GiB VRAM), 32K ctx x par=2, 55.5K Shared Paged NVFP4 KV
+#   HOST=0.0.0.0 TENSORFOLD_API_KEY=... ./start.sh  expose on LAN with API key authentication
 #   DRY_RUN=1 ./start.sh                  print launch command only
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
@@ -28,8 +29,10 @@ ARGS=(
   --temperature "$TEMPERATURE"
   --top-p "$TOP_P"
   --top-k "$TOP_K"
-  --metrics-open
 )
+[[ "${METRICS_OPEN:-0}" == 1 ]] && ARGS+=(--metrics-open)
+[[ -n "${TENSORFOLD_API_KEY:-}" ]] && ARGS+=(--api-key "$TENSORFOLD_API_KEY")
+[[ -n "${TENSORFOLD_API_KEY_FILE:-}" ]] && ARGS+=(--api-key-file "$TENSORFOLD_API_KEY_FILE")
 [[ -n "$PROMPT_CACHE_GIB" ]] && ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB")
 [[ "$THINKING" == 1 ]] && ARGS+=(--thinking) || ARGS+=(--no-thinking)
 [[ "$LOOP_GUARD" == 1 ]] && ARGS+=(--loop-guard --loop-guard-stop)
@@ -93,10 +96,21 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
   exit 0
 fi
 
+if [[ "$HOST" != "127.0.0.1" && "$HOST" != "localhost" && "$HOST" != "::1" && -z "${TENSORFOLD_API_KEY:-}" && -z "${TENSORFOLD_API_KEY_FILE:-}" ]]; then
+  echo "[start.sh] WARNING: binding HOST=$HOST without TENSORFOLD_API_KEY or TENSORFOLD_API_KEY_FILE; API is unauthenticated on this interface." >&2
+fi
+
 ./stop.sh >/dev/null 2>&1 || true
 nohup "${ENV_CMD[@]}" "$TF_BIN" "${ARGS[@]}" "$@" > "$LOGFILE" 2>&1 </dev/null &
 echo $! > "$PIDFILE"
-echo "[start.sh] PID=$(cat "$PIDFILE") port=$PORT ranks=$RANKS gpus=$GPUS split=$SPLIT bpw=$BPW kv=$KV_DTYPE(pages=${KV_PAGES:-0},res=${KV_RESERVE_MIB:-def}) ctx=$CONTEXT par=$PARALLEL win=$WINDOW rb=$ROLLBACK vision=$VISION guard=$THAI_GUARD pcache=${PROMPT_CACHE_GIB}G drafter=$DRAFTER:$MTP_DRAFTS(adapt=${MTP_ADAPTIVE:-0}) log=$LOGFILE"
+echo "[start.sh] PID=$(cat "$PIDFILE") host=$HOST port=$PORT ranks=$RANKS gpus=$GPUS split=$SPLIT bpw=$BPW kv=$KV_DTYPE(pages=${KV_PAGES:-0},res=${KV_RESERVE_MIB:-def}) ctx=$CONTEXT par=$PARALLEL win=$WINDOW rb=$ROLLBACK vision=$VISION guard=$THAI_GUARD pcache=${PROMPT_CACHE_GIB}G drafter=$DRAFTER:$MTP_DRAFTS(adapt=${MTP_ADAPTIVE:-0}) auth=$([[ -n "${TENSORFOLD_API_KEY:-}${TENSORFOLD_API_KEY_FILE:-}" ]] && echo on || echo off) log=$LOGFILE"
+
+case "$HOST" in
+  ""|0.0.0.0) PROBE_HOST="127.0.0.1" ;;
+  ::) PROBE_HOST="[::1]" ;;
+  *:*) PROBE_HOST="[$HOST]" ;;
+  *) PROBE_HOST="$HOST" ;;
+esac
 
 for i in $(seq 1 180); do
   if ! kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -104,13 +118,13 @@ for i in $(seq 1 180); do
     tail -n 40 "$LOGFILE" >&2
     exit 1
   fi
-  if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null 2>&1; then
-    echo "[start.sh] READY on http://127.0.0.1:${PORT} (${i}s)"
+  if curl -sf "http://${PROBE_HOST}:${PORT}/health" >/dev/null 2>&1; then
+    echo "[start.sh] READY on http://${PROBE_HOST}:${PORT} (${i}s)"
     exit 0
   fi
   sleep 1
 done
 
-echo "[start.sh] ERROR: timed out waiting for http://127.0.0.1:${PORT}/v1/models" >&2
+echo "[start.sh] ERROR: timed out waiting for http://${PROBE_HOST}:${PORT}/health" >&2
 tail -n 40 "$LOGFILE" >&2
 exit 1

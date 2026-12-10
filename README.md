@@ -70,7 +70,9 @@ DRY_RUN=1 ./start.sh
 ./stop.sh
 ```
 
-Copy `.env.example` to `.env` to persist custom settings (such as `PORT`, `SERVED_NAME`, `MODEL_DIR`, `VISION`, `THAI_GUARD`, or `PROMPT_CACHE_GIB`).
+Copy `.env.example` to `.env` to persist custom settings (such as `PORT`, `SERVED_NAME`, `MODEL_DIR`, `VISION`, `THAI_GUARD`, or `PROMPT_CACHE_GIB`). CLI environment overrides (e.g. `RANKS=2 BPW=4.0 ./start.sh`) always take precedence over `.env`.
+
+> **Security note (LAN / remote access):** The server binds to `127.0.0.1` by default (`HOST=127.0.0.1`) with `--metrics-open` disabled. Before exposing the API on a LAN with `HOST=0.0.0.0`, set `TENSORFOLD_API_KEY=<secret>` (or `TENSORFOLD_API_KEY_FILE=/path/to/keys.txt`) so requests require `Authorization: Bearer ...` authentication. The raised `192 MiB` HTTP body cap applies only to chat/multimodal routes when `--vision` is active; all other routes remain capped at `32 MiB` (or `64 KiB` for bodyless routes).
 
 ---
 
