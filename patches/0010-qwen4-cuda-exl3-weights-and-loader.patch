@@ -1,0 +1,1908 @@
+# Qwen4 EXL3 sharded multi-GPU loader and W8A16/BF16 weight conversion
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Implements per-GPU SPLIT expert sharding, W8A16/BF16 dense conversion, and rank-0 duplicate dense weight elimination.
+# Files (1): zig/src/families/qwen4/cuda_exl3.zig
+
+diff --git a/zig/src/families/qwen4/cuda_exl3.zig b/zig/src/families/qwen4/cuda_exl3.zig
+index c0e337b8..c6b09ba3 100644
+--- a/zig/src/families/qwen4/cuda_exl3.zig
++++ b/zig/src/families/qwen4/cuda_exl3.zig
+@@ -1,25 +1,276 @@
+-//! Native EXL3 projections and routed experts for the text model.
++//! Native EXL3 projections, routed experts, MTP experts, and sharded lm_head (1..8 GPU P2P on CUDA).
+ const std = @import("std");
+ const cfg = @import("config.zig");
+ const Reader = @import("reader.zig").Reader;
+ const shape = @import("exl3_checkpoint.zig");
+ const routing = @import("cuda_experts.zig");
+ 
++const max_world: usize = 8;
++const W8Entry = struct { w: u64, s: u64 };
++
++const EpPlan = struct {
++    world: usize = 1,
++    ordinals: [max_world]c_int = @splat(0),
++    bases: [max_world]usize = @splat(0),
++    counts: [max_world]usize = @splat(0),
++    head_shard: bool = true,
++    items_mode: u32 = 1, // 0=off, 1=rows>16 (default), 2=always
++    wide_tile: bool = true, // tile=32 for mul1 when rows>=128
++    dense_w8: bool = true, // de-trellis 8-bit dense layers in-place to INT8 W8A16
++    p2p_kv: bool = true, // allow stream KV caches across P2P GPUs
++    direct_partial: bool = true, // write peer partial float4 directly to GPU 0 over P2P
++
++    fn parse(total_experts: usize) !EpPlan {
++        const proc = @import("sys").environment.Process{};
++        var out: EpPlan = .{};
++        out.counts[0] = total_experts;
++        if (proc.get("TF_QWEN4_EXL3_HEAD_SHARD")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.mem.eql(u8, t, "0")) out.head_shard = false;
++        }
++        if (proc.get("TF_QWEN4_EXL3_ITEMS")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (t.len > 0) out.items_mode = std.fmt.parseInt(u32, t, 10) catch 1;
++        }
++        if (proc.get("TF_QWEN4_EXL3_WIDE")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.mem.eql(u8, t, "0")) out.wide_tile = false;
++        }
++        if (proc.get("TF_QWEN4_EXL3_DENSE_W8")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.mem.eql(u8, t, "0")) out.dense_w8 = false;
++        }
++        if (proc.get("TF_QWEN4_P2P_KV")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.mem.eql(u8, t, "0")) out.p2p_kv = false;
++        }
++        if (proc.get("TF_QWEN4_EXL3_DIRECT_PARTIAL")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.mem.eql(u8, t, "0")) out.direct_partial = false;
++        }
++        const gpus_raw = proc.get("TF_QWEN4_EXL3_GPUS") orelse return out;
++        const gpus_trim = std.mem.trim(u8, gpus_raw, " \t\r\n");
++        if (gpus_trim.len == 0) return out;
++
++        var w: usize = 0;
++        var it = std.mem.splitScalar(u8, gpus_trim, 0x2c);
++        while (it.next()) |tok| {
++            const t = std.mem.trim(u8, tok, " \t");
++            if (t.len == 0) continue;
++            if (w >= max_world) return error.Qwen4RoutedLayer;
++            out.ordinals[w] = std.fmt.parseInt(c_int, t, 10) catch return error.Qwen4RoutedLayer;
++            w += 1;
++        }
++        if (w == 0) return out;
++        out.world = w;
++
++        if (proc.get("TF_QWEN4_EXL3_SPLIT")) |split_raw| {
++            const s_trim = std.mem.trim(u8, split_raw, " \t\r\n");
++            if (s_trim.len > 0) {
++                var idx: usize = 0;
++                var sum: usize = 0;
++                var sit = std.mem.splitScalar(u8, s_trim, 0x2c);
++                while (sit.next()) |tok| {
++                    const t = std.mem.trim(u8, tok, " \t");
++                    if (t.len == 0) continue;
++                    if (idx >= w) return error.Qwen4RoutedLayer;
++                    const c_val = std.fmt.parseInt(usize, t, 10) catch return error.Qwen4RoutedLayer;
++                    out.counts[idx] = c_val;
++                    sum += c_val;
++                    idx += 1;
++                }
++                if (idx != w or sum != total_experts) return error.Qwen4RoutedLayer;
++            } else {
++                autoSplit(&out, total_experts);
++            }
++        } else {
++            autoSplit(&out, total_experts);
++        }
++
++        var base: usize = 0;
++        for (0..w) |r| {
++            out.bases[r] = base;
++            base += out.counts[r];
++        }
++        return out;
++    }
++
++    fn autoSplit(out: *EpPlan, total: usize) void {
++        const w = out.world;
++        if (w == 1) {
++            out.counts[0] = total;
++            return;
++        }
++        // Leave extra VRAM headroom on GPU 0 for dense weights + BF16 KV cache.
++        const g0: usize = if (w == 2) (total * 3) / 8 else ((total / (w + 2)) / 8) * 8;
++        out.counts[0] = g0;
++        const rem = total - g0;
++        const peers = w - 1;
++        const each = rem / peers;
++        const extra = rem % peers;
++        for (1..w) |r| {
++            out.counts[r] = each + (if (r - 1 < extra) @as(usize, 1) else 0);
++        }
++    }
++};
++
++fn align256(n: usize) usize {
++    return (n + 255) / 256 * 256;
++}
++
+ pub fn Weights(comptime C: type) type {
+     const E = C.exl3_experts;
+     const U = C.exl3_upload;
++    const G = C.grouped;
+     return struct {
+         const Self = @This();
+         const slab = 16 << 20;
++
++        fn planSizes(experts: usize, rows: usize, slots: usize) [5]usize {
++            const p = rows * slots;
++            const hist = if (p > G.small) (p + G.small - 1) / G.small * (experts + 1) else 1;
++            return .{ p * 4, G.maxItems(p, experts + 1, 16) * 12, 8, p * 4, hist * 4 };
++        }
++
++        fn planBytes(experts: usize, rows: usize, slots: usize) usize {
++            var n: usize = 0;
++            for (planSizes(experts, rows, slots)) |b| n += align256(b);
++            return n;
++        }
++
++        fn planAt(base: u64, experts: usize, rows: usize, slots: usize) G.Plan {
++            var at = base;
++            var ptr: [5]u64 = undefined;
++            for (&ptr, planSizes(experts, rows, slots)) |*q, b| {
++                q.* = at;
++                at += align256(b);
++            }
++            return .{ .members = ptr[0], .items = ptr[1], .counts = ptr[2], .rank = ptr[3], .hist = ptr[4] };
++        }
++
++        const Peer = struct {
++            ctx: C.Context,
++            stream: C.Stream,
++            ev_done: C.Event,
++            hc_mod: C.Module,
++            localize: C.Function,
++            scatter_rows: C.Function,
++            experts: E.Experts,
++            plan_mod: ?C.Module,
++            router: ?G.Router,
++            upload: U.Uploader,
++            layers: []E.Layer,
++            mtp_layer: ?E.Layer,
++            storage: C.DeviceBuffer,
++            scratch: E.Scratch,
++            plan_buf: ?C.DeviceBuffer,
++            plan: ?G.Plan,
++            in_buf: C.DeviceBuffer,
++            ids_buf: C.DeviceBuffer,
++            wts_buf: C.DeviceBuffer,
++            partial_out: C.DeviceBuffer,
++            dense: ?C.exl3.Dense,
++            proj_mod: ?C.Module,
++            w8_gemv: ?C.Function,
++            w8_gemv_m16: ?C.Function,
++            w8_gemm_tc: ?C.Function,
++            w8_gemm_tc_32: ?C.Function,
++            w8_gemm_tc_m16: ?C.Function,
++            head_trellis: ?C.DeviceBuffer,
++            head_suh: ?C.DeviceBuffer,
++            head_svh: ?C.DeviceBuffer,
++            head_scales: ?C.DeviceBuffer,
++            head_w8_ready: bool,
++            head_out: ?C.DeviceBuffer,
++            head_w: ?C.exl3.Weight,
++            argmax_shard: ?C.Function,
++            head_am_vals: ?C.DeviceBuffer,
++            head_am_ids: ?C.DeviceBuffer,
++            head_col_offset: usize,
++            base: u32,
++            count: u32,
++
++            fn deinit(p: *Peer, a: std.mem.Allocator) void {
++                p.ctx.makeCurrent() catch {};
++                p.ctx.synchronize() catch {};
++                if (p.head_am_ids) |*b| b.free();
++                if (p.head_am_vals) |*b| b.free();
++                if (p.head_out) |*b| b.free();
++                if (p.head_scales) |*b| b.free();
++                if (p.head_svh) |*b| b.free();
++                if (p.head_suh) |*b| b.free();
++                if (p.head_trellis) |*b| b.free();
++                if (p.proj_mod) |*m| m.unload();
++                if (p.dense) |*d| d.unload();
++                if (p.plan_buf) |*b| b.free();
++                p.partial_out.free();
++                p.wts_buf.free();
++                p.ids_buf.free();
++                p.in_buf.free();
++                p.storage.free();
++                a.free(p.layers);
++                if (p.plan_mod) |*m| m.unload();
++                p.experts.unload();
++                p.hc_mod.unload();
++                p.upload.deinit();
++                p.ev_done.deinit();
++                p.stream.deinit();
++                p.ctx.deinit();
++            }
++        };
++
+         a: std.mem.Allocator,
++        primary_ctx: ?*const C.Context,
++        dims: usize,
++        vocab: usize,
++        total_experts: usize,
++        top_k: usize,
++        codebook: C.exl3.Codebook,
++        local_base: u32,
++        local_count: u32,
++        items_mode: u32,
++        wide_tile: bool,
++        p2p_kv: bool,
++        direct_partial: bool,
++        head_sharded: bool,
++        w8_gemv: ?C.Function = null,
++        w8_gemv_m16: ?C.Function = null,
++        w8_gemm_tc: ?C.Function = null,
++        w8_gemm_tc_32: ?C.Function = null,
++        w8_gemm_tc_m16: ?C.Function = null,
++        w8_ptrs: std.AutoHashMapUnmanaged(u64, W8Entry) = .empty,
++        mtp_w8_buf: ?C.DeviceBuffer = null,
++        hc_w8_scales: ?C.DeviceBuffer = null,
++        argmax_shard_fn: ?C.Function = null,
++        argmax_merge_fn: ?C.Function = null,
++        head_am_vals: ?C.DeviceBuffer = null,
++        head_am_ids: ?C.DeviceBuffer = null,
++        local_head_w8_ptr: u64 = 0,
++        local_head_w8_scales: ?C.DeviceBuffer = null,
++        head_stage: ?C.DeviceBuffer = null,
++        peer_partials: ?C.DeviceBuffer = null,
++        head_shard_n: usize,
++        head_max_rows: usize,
+         upload: U.Uploader,
+         dense: C.exl3.Dense,
+-        experts: E.Experts,
++        experts: ?E.Experts,
++        plan_mod: ?C.Module,
++        router: ?G.Router,
+         layers: []E.Layer,
++        mtp_layer: ?E.Layer,
+         storage: C.DeviceBuffer,
+         scratch: E.Scratch,
++        plan_buf: ?C.DeviceBuffer,
++        plan: ?G.Plan,
++        local_ids: ?C.DeviceBuffer,
++        local_head_out: ?C.DeviceBuffer,
++        ev_route: ?C.Event,
+         route: C.Function,
+         mix: C.Function,
++        mix_partials: ?C.Function,
++        localize: ?C.Function,
++        scatter_rows: ?C.Function,
++        peers: []Peer,
+ 
+         const SlabSim = struct {
+             total: usize = 0,
+@@ -41,34 +292,110 @@ pub fn Weights(comptime C: type) type {
+             }
+         };
+ 
++        fn hasMtpExperts(r: *Reader, c: *const cfg.Config) bool {
++            return c.mtp_layers > 0 and r.header.contains("mtp.layers.0.mlp.experts.0.gate_proj.trellis");
++        }
++
++        fn headStem(r: *Reader) []const u8 {
++            return if (r.namespace == .mlx) "language_model.lm_head" else "lm_head";
++        }
++
++        fn canShardHead(r: *Reader, c: *const cfg.Config, ep: EpPlan) bool {
++            if (ep.world <= 1 or !ep.head_shard or c.tie_embeddings) return false;
++            if (c.vocab % (ep.world * 128) != 0) return false;
++            return shape.hasMatrix(r.header, headStem(r));
++        }
++
++        fn addLayerSim(sim: *SlabSim, r: *Reader, c: *const cfg.Config, layer_stem: []const u8, base: usize, count: usize) !void {
++            inline for (shape.expert_projections) |part| {
++                for (base .. base + count) |id| {
++                    var buf: [320]u8 = undefined;
++                    const name = try std.fmt.bufPrint(&buf, "{s}.mlp.experts.{d}.{s}.trellis", .{ layer_stem, id, part });
++                    const entry = r.header.get(name) orelse return error.Qwen4RoutedLayer;
++                    try sim.add(entry.end - entry.begin);
++                }
++            }
++            for (0..3) |_| try sim.add(try std.math.mul(usize, count, @sizeOf(u64)));
++            for (0..3) |_| try sim.add(try std.math.mul(usize, count, @sizeOf(i32)));
++            const dim_bytes = try std.math.mul(usize, try std.math.mul(usize, count, c.hidden), 2);
++            const width_bytes = try std.math.mul(usize, try std.math.mul(usize, count, c.intermediate), 2);
++            try sim.add(dim_bytes);
++            try sim.add(dim_bytes);
++            try sim.add(width_bytes);
++            try sim.add(width_bytes);
++            try sim.add(width_bytes);
++            try sim.add(dim_bytes);
++        }
++
+         pub fn bytes(r: *Reader, c: *const cfg.Config, rows: usize) !usize {
++            const ep = try EpPlan.parse(c.experts);
++            const local_n = ep.counts[0];
+             const prefix = r.namespace.prefix();
+             var sim: SlabSim = .{};
+-            for (0..c.layers) |i| {
+-                inline for (shape.expert_projections) |part| {
+-                    for (0..c.experts) |id| {
+-                        var buf: [320]u8 = undefined;
+-                        const name = try std.fmt.bufPrint(&buf, "{s}layers.{d}.mlp.experts.{d}.{s}.trellis", .{ prefix, i, id, part });
+-                        const entry = r.header.get(name) orelse return error.Qwen4RoutedLayer;
+-                        try sim.add(entry.end - entry.begin);
+-                    }
+-                }
+-                // Match U.layer upload order: pointer tables, k2 tables, and stacked fp16 suh/svh scales.
+-                for (0..3) |_| try sim.add(try std.math.mul(usize, c.experts, @sizeOf(u64)));
+-                for (0..3) |_| try sim.add(try std.math.mul(usize, c.experts, @sizeOf(i32)));
+-                const dim_bytes = try std.math.mul(usize, try std.math.mul(usize, c.experts, c.hidden), 2);
+-                const width_bytes = try std.math.mul(usize, try std.math.mul(usize, c.experts, c.intermediate), 2);
+-                try sim.add(dim_bytes);
+-                try sim.add(dim_bytes);
+-                try sim.add(width_bytes);
+-                try sim.add(width_bytes);
+-                try sim.add(width_bytes);
+-                try sim.add(dim_bytes);
+-            }
+-            const extra = try std.math.add(usize, try E.scratchBytes(geometry(c), rows, c.top_k), denseRoom(c));
++            if (local_n > 0) {
++                for (0..c.layers) |i| {
++                    var lbuf: [128]u8 = undefined;
++                    const stem = try std.fmt.bufPrint(&lbuf, "{s}layers.{d}", .{ prefix, i });
++                    try addLayerSim(&sim, r, c, stem, ep.bases[0], local_n);
++                }
++                if (hasMtpExperts(r, c)) {
++                    try addLayerSim(&sim, r, c, "mtp.layers.0", ep.bases[0], local_n);
++                }
++            }
++            const use_fused_g0 = (ep.items_mode > 0 and ep.world > 1);
++            const scratch_b: usize = if (local_n > 0)
++                (if (use_fused_g0) try E.fusedBytes(geometry(c, local_n), rows, c.top_k) else try E.scratchBytes(geometry(c, local_n), rows, c.top_k))
++            else
++                try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), try std.math.mul(usize, c.hidden, 4));
++            const plan_b: usize = if (local_n > 0 and ep.items_mode > 0) planBytes(local_n, rows, c.top_k) else 0;
++            const ids_b = try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), 4);
++            const head_max_rows = @min(rows, @as(usize, 64));
++            const head_out_b: usize = if (canShardHead(r, c, ep))
++                try std.math.mul(usize, try std.math.mul(usize, head_max_rows, c.vocab / ep.world), 2)
++            else
++                0;
++            var extra = try std.math.add(usize, scratch_b, plan_b);
++            extra = try std.math.add(usize, extra, ids_b);
++            extra = try std.math.add(usize, extra, head_out_b);
++            extra = try std.math.add(usize, extra, denseRoom(c));
+             return std.math.add(usize, sim.total, extra);
+         }
+ 
++        pub fn peerKvBudget(driver: *const C.Driver, r: *Reader, c: *const cfg.Config, rows: usize) u64 {
++            const ep = EpPlan.parse(c.experts) catch return 0;
++            if (!ep.p2p_kv or ep.world <= 1) return 0;
++            const prefix = r.namespace.prefix();
++            const head_sharded = canShardHead(r, c, ep);
++            const head_shard_n: usize = if (head_sharded) c.vocab / ep.world else 0;
++            const head_max_rows = @min(rows, @as(usize, 64));
++            const head_bytes: usize = if (head_sharded) c.hidden * head_shard_n + head_shard_n * 2 + head_max_rows * head_shard_n * 2 + (16 << 20) else 0;
++            const reserve: u64 = 768 * 1024 * 1024;
++            var total_peer_kv: u64 = 0;
++            for (1..ep.world) |idx| {
++                const p_count = ep.counts[idx];
++                var dev: C.abi.Device = 0;
++                var total_mem: usize = 0;
++                if (driver.api.cuDeviceGet(&dev, ep.ordinals[idx]) != C.abi.success) continue;
++                if (driver.api.cuDeviceTotalMem_v2(&total_mem, dev) != C.abi.success) continue;
++                var sim: SlabSim = .{};
++                for (0..c.layers) |i| {
++                    var lbuf: [128]u8 = undefined;
++                    const stem = std.fmt.bufPrint(&lbuf, "{s}layers.{d}", .{ prefix, i }) catch break;
++                    addLayerSim(&sim, r, c, stem, ep.bases[idx], p_count) catch break;
++                }
++                if (hasMtpExperts(r, c)) {
++                    addLayerSim(&sim, r, c, "mtp.layers.0", ep.bases[idx], p_count) catch {};
++                }
++                const pm = geometry(c, p_count);
++                const scratch_b = E.fusedBytes(pm, rows, c.top_k) catch (64 << 20);
++                const used: u64 = @as(u64, sim.total) + @as(u64, scratch_b) + @as(u64, head_bytes) + reserve;
++                if (@as(u64, total_mem) > used) {
++                    total_peer_kv += @as(u64, total_mem) - used;
++                }
++            }
++            return total_peer_kv;
++        }
++
+         fn cudaCodebook(cb: shape.Codebook) C.exl3.Codebook {
+             return switch (cb) {
+                 .inst3 => .inst3,
+@@ -77,61 +404,672 @@ pub fn Weights(comptime C: type) type {
+             };
+         }
+ 
+-        fn geometry(c: *const cfg.Config) E.Layer {
+-            return .{ .dims = c.hidden, .width = c.intermediate, .experts = c.experts, .codebook = cudaCodebook(c.quant.exl3_codebook), .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .suh_d = 0, .svh_g = 0, .svh_u = 0, .svh_d = 0 };
++        fn geometry(c: *const cfg.Config, count: usize) E.Layer {
++            return .{ .dims = c.hidden, .width = c.intermediate, .experts = count, .codebook = cudaCodebook(c.quant.exl3_codebook), .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .suh_d = 0, .svh_g = 0, .svh_u = 0, .svh_d = 0 };
+         }
+ 
+         fn denseRoom(c: *const cfg.Config) usize {
+-            // Reserve the head's split-K accumulation bytes plus rotated inputs and counters.
+             const w: C.exl3.Weight = .{ .trellis = 0, .suh = 0, .svh = 0, .k = @intCast(c.hidden), .n = @intCast(c.vocab), .halves = 16, .codebook = cudaCodebook(c.quant.exl3_codebook), .stride_k = 0, .stride_nb = 0 };
+             return C.exl3.Linear.zBytes(w, 128) + C.exl3.Linear.counterBytes(w) + 128 * c.wide() * 2 + (16 << 20);
+         }
+ 
++        fn uploadOneLayer(u: *U.Uploader, a: std.mem.Allocator, temp_a: std.mem.Allocator, r: *Reader, c: *const cfg.Config, layer_stem: []const u8, base: usize, count: usize, p: *cfg.Problem) !E.Layer {
++            var projects: [3][]U.Proj = undefined;
++            for (&projects) |*list| list.* = try temp_a.alloc(U.Proj, count);
++            for (0..count) |local_id| {
++                const id = base + local_id;
++                inline for (shape.expert_projections, 0..) |part, j| {
++                    var buf: [320]u8 = undefined;
++                    const stem = try std.fmt.bufPrint(&buf, "{s}.mlp.experts.{d}.{s}", .{ layer_stem, id, part });
++                    const group = try r.exl3Parts(stem, if (j == 2) c.hidden else c.intermediate, if (j == 2) c.intermediate else c.hidden, c.quant.exl3_codebook, p);
++                    projects[j][local_id] = .{ .trellis = group.parts.trellis.bytes, .suh = group.parts.suh.bytes, .svh = group.parts.svh.bytes, .k2 = group.halves };
++                }
++            }
++            var layer = try U.layer(u, a, c.hidden, c.intermediate, cudaCodebook(c.quant.exl3_codebook), 0, 0, projects[0], projects[1], projects[2]);
++            var gu_mask: u32 = 0;
++            var d_mask: u32 = 0;
++            var gu_same = true;
++            for (0..count) |li| {
++                if (projects[0][li].k2 != projects[1][li].k2) gu_same = false;
++                if (projects[0][li].k2 < 32) gu_mask |= @as(u32, 1) << @intCast(projects[0][li].k2);
++                if (projects[2][li].k2 < 32) d_mask |= @as(u32, 1) << @intCast(projects[2][li].k2);
++            }
++            if (gu_same and gu_mask != 0) {
++                if (@popCount(gu_mask) == 1) {
++                    layer.uniform_k2_gu = @intCast(@ctz(gu_mask));
++                } else {
++                    layer.mixed_gu = gu_mask;
++                }
++            }
++            if (d_mask != 0) {
++                if (@popCount(d_mask) == 1) {
++                    layer.uniform_k2_d = @intCast(@ctz(d_mask));
++                } else {
++                    layer.mixed_d = d_mask;
++                }
++            }
++            return layer;
++        }
++
++        fn uploadSlice(u: *U.Uploader, a: std.mem.Allocator, r: *Reader, c: *const cfg.Config, base: usize, count: usize, p: *cfg.Problem) ![]E.Layer {
++            const layers = try a.alloc(E.Layer, c.layers);
++            errdefer a.free(layers);
++            var temp = std.heap.ArenaAllocator.init(a);
++            defer temp.deinit();
++            for (layers, 0..) |*layer, i| {
++                var lbuf: [128]u8 = undefined;
++                const stem = try std.fmt.bufPrint(&lbuf, "{s}layers.{d}", .{ r.namespace.prefix(), i });
++                layer.* = try uploadOneLayer(u, a, temp.allocator(), r, c, stem, base, count, p);
++                _ = temp.reset(.retain_capacity);
++            }
++            return layers;
++        }
++
++        fn uploadHeadShard(driver: *const C.Driver, a: std.mem.Allocator, r: *Reader, c: *const cfg.Config, col_from: usize, n_shard: usize, p: *cfg.Problem) !struct {
++            trellis: C.DeviceBuffer,
++            suh: C.DeviceBuffer,
++            svh: C.DeviceBuffer,
++            w: C.exl3.Weight,
++        } {
++            const stem = headStem(r);
++            const group = try r.exl3Parts(stem, c.vocab, c.hidden, c.quant.exl3_codebook, p);
++            const k = c.hidden;
++            const kt = k / 16;
++            const nt = c.vocab / 16;
++            const nt_from = col_from / 16;
++            const nt_shard = n_shard / 16;
++            const tile_bytes = @as(usize, group.halves) * 16; // halves * 8 i16 elements * 2 bytes
++            const packed_len = kt * nt_shard * tile_bytes;
++            const host_buf = try a.alloc(u8, packed_len);
++            defer a.free(host_buf);
++            for (0..kt) |ti| {
++                const src_off = (ti * nt + nt_from) * tile_bytes;
++                const dst_off = ti * nt_shard * tile_bytes;
++                @memcpy(host_buf[dst_off .. dst_off + nt_shard * tile_bytes], group.parts.trellis.bytes[src_off .. src_off + nt_shard * tile_bytes]);
++            }
++            var d_trellis = try C.DeviceBuffer.alloc(driver, packed_len);
++            errdefer d_trellis.free();
++            try d_trellis.upload(0, host_buf);
++
++            var d_suh = try C.DeviceBuffer.alloc(driver, group.parts.suh.bytes.len);
++            errdefer d_suh.free();
++            try d_suh.upload(0, group.parts.suh.bytes);
++
++            const svh_slice = group.parts.svh.bytes[col_from * 2 .. (col_from + n_shard) * 2];
++            var d_svh = try C.DeviceBuffer.alloc(driver, svh_slice.len);
++            errdefer d_svh.free();
++            try d_svh.upload(0, svh_slice);
++
++            const strides = C.exl3.strides(k, n_shard, group.halves, false);
++            return .{
++                .trellis = d_trellis,
++                .suh = d_suh,
++                .svh = d_svh,
++                .w = .{
++                    .trellis = d_trellis.ptr,
++                    .suh = d_suh.ptr,
++                    .svh = d_svh.ptr,
++                    .k = @intCast(k),
++                    .n = @intCast(n_shard),
++                    .halves = group.halves,
++                    .codebook = cudaCodebook(c.quant.exl3_codebook),
++                    .stride_k = strides.k,
++                    .stride_nb = strides.nb,
++                },
++            };
++        }
++
+         pub fn load(a: std.mem.Allocator, r: *Reader, g: anytype, matrices: anytype, rows: usize, p: *cfg.Problem) !Self {
+             const c = g.c;
+             const driver = g.backend.driver;
++            const primary_ctx = g.backend.context;
++            const ep = try EpPlan.parse(c.experts);
++            const multi = ep.world > 1;
++            const local_n = ep.counts[0];
++            const has_mtp = hasMtpExperts(r, c);
++            const head_sharded = canShardHead(r, c, ep);
++            const head_shard_n: usize = if (head_sharded) c.vocab / ep.world else c.vocab;
++            const total_layer_slots = c.layers + (if (has_mtp) @as(usize, 1) else 0);
++
+             var dense = try C.exl3.Dense.load(driver);
+             errdefer dense.unload();
+-            var experts = try E.Experts.load(driver);
+-            errdefer experts.unload();
+-            const layers = try a.alloc(E.Layer, c.layers);
+-            errdefer a.free(layers);
+-            const m = geometry(c);
+-            var storage = try C.DeviceBuffer.alloc(driver, try E.scratchBytes(m, rows, c.top_k));
+-            errdefer storage.free();
+-            var u: U.Uploader = .{ .d = driver, .gpa = a, .slab = slab, .max_buffers = c.layers * c.experts * 3 + c.layers * 9 };
++
++            var experts: ?E.Experts = if (local_n > 0) try E.Experts.load(driver) else null;
++            errdefer if (experts) |*e| e.unload();
++
++            var plan_mod: ?C.Module = if (local_n > 0 and ep.items_mode > 0) try C.Module.load(driver, C.kernels.experts) else null;
++            errdefer if (plan_mod) |*m| m.unload();
++            const router: ?G.Router = if (plan_mod) |m| try G.Router.resolve(m) else null;
++
++            var u: U.Uploader = .{ .d = driver, .gpa = a, .slab = slab, .max_buffers = if (local_n > 0) total_layer_slots * local_n * 3 + total_layer_slots * 16 else 1 };
+             errdefer u.deinit();
+-            var temp = std.heap.ArenaAllocator.init(a);
+-            defer temp.deinit();
+-            var projects: [3][]U.Proj = undefined;
+-            for (&projects) |*list| list.* = try temp.allocator().alloc(U.Proj, c.experts);
+-            for (layers, 0..) |*layer, i| {
+-                for (0..c.experts) |id| {
+-                    inline for (shape.expert_projections, 0..) |part, j| {
+-                        var buf: [320]u8 = undefined;
+-                        const stem = try std.fmt.bufPrint(&buf, "{s}layers.{d}.mlp.experts.{d}.{s}", .{ r.namespace.prefix(), i, id, part });
+-                        const group = try r.exl3Parts(stem, if (j == 2) c.hidden else c.intermediate, if (j == 2) c.intermediate else c.hidden, c.quant.exl3_codebook, p);
+-                        projects[j][id] = .{ .trellis = group.parts.trellis.bytes, .suh = group.parts.suh.bytes, .svh = group.parts.svh.bytes, .k2 = group.halves };
++
++            const layers: []E.Layer = if (local_n > 0) try uploadSlice(&u, a, r, c, ep.bases[0], local_n, p) else &.{};
++            errdefer if (layers.len > 0) a.free(layers);
++
++            var mtp_layer: ?E.Layer = null;
++            if (has_mtp and local_n > 0) {
++                var temp = std.heap.ArenaAllocator.init(a);
++                defer temp.deinit();
++                mtp_layer = try uploadOneLayer(&u, a, temp.allocator(), r, c, "mtp.layers.0", ep.bases[0], local_n, p);
++            }
++
++            const use_fused_g0 = (ep.items_mode > 0 and ep.world > 1);
++            const storage_bytes: usize = if (local_n > 0)
++                (if (use_fused_g0) try E.fusedBytes(geometry(c, local_n), rows, c.top_k) else try E.scratchBytes(geometry(c, local_n), rows, c.top_k))
++            else
++                try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), try std.math.mul(usize, c.hidden, 4));
++            var storage = try C.DeviceBuffer.alloc(driver, storage_bytes);
++            errdefer storage.free();
++
++            const scratch: E.Scratch = if (local_n > 0)
++                (if (use_fused_g0) try E.fusedScratch(storage.ptr, geometry(c, local_n), rows, c.top_k) else try E.scratch(storage.ptr, geometry(c, local_n), rows, c.top_k))
++            else
++                .{ .xg = 0, .xu = 0, .xd = 0, .z = 0, .y = storage.ptr, .ids = 0, .count = 0, .members = 0, .rows = rows, .slots = c.top_k };
++
++            var plan_buf: ?C.DeviceBuffer = if (local_n > 0 and ep.items_mode > 0)
++                try C.DeviceBuffer.alloc(driver, planBytes(local_n, rows, c.top_k))
++            else
++                null;
++            errdefer if (plan_buf) |*b| b.free();
++            const plan_val: ?G.Plan = if (plan_buf) |b| planAt(b.ptr, local_n, rows, c.top_k) else null;
++
++            var local_ids: ?C.DeviceBuffer = if (multi and local_n > 0)
++                try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), 4))
++            else
++                null;
++            errdefer if (local_ids) |*b| b.free();
++
++            const head_max_rows = @min(rows, @as(usize, 64));
++            var local_head_out: ?C.DeviceBuffer = if (head_sharded)
++                try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, head_max_rows, head_shard_n), 2))
++            else
++                null;
++            errdefer if (local_head_out) |*b| b.free();
++
++            var ev_route: ?C.Event = if (multi) try C.Event.init(driver, false) else null;
++            errdefer if (ev_route) |*ev| ev.deinit();
++
++            const route_fn = try g.activation.?.module.function("q4_route");
++            const mix_fn = try g.activation.?.module.function("q4_mix_exl3");
++            const mix_partials_fn: ?C.Function = g.activation.?.module.function("q4_mix_partials") catch null;
++            const localize_fn: ?C.Function = if (multi and local_n > 0) try g.activation.?.module.function("q4_localize_ids") else null;
++            const scatter_fn: ?C.Function = if (head_sharded) try g.activation.?.module.function("q4_scatter_rows") else null;
++            const argmax_shard_fn: ?C.Function = if (head_sharded) (g.activation.?.module.function("q4_argmax_shard_bf16") catch null) else null;
++            const argmax_merge_fn: ?C.Function = if (head_sharded) (g.activation.?.module.function("q4_argmax_merge_shards") catch null) else null;
++
++            var it = matrices.valueIterator();
++            while (it.next()) |matrix| {
++                if (matrix.exl3_halves != 0) try dense.reserve(g.backend.stream, weight(matrix.*));
++            }
++
++            const w8_gemv_fn: ?C.Function = if (g.projection) |*pr| (pr.module.function("tf_qwen4_w8_gemv_fast") catch null) else null;
++            const w8_gemv_m16_fn: ?C.Function = if (g.projection) |*pr| (pr.module.function("tf_qwen4_w8_gemv_m16") catch null) else null;
++            const w8_gemm_tc_fn: ?C.Function = if (g.projection) |*pr| (pr.module.function("tf_qwen4_w8_gemm_tc") catch null) else null;
++            const w8_gemm_tc_32_fn: ?C.Function = if (g.projection) |*pr| (pr.module.function("tf_qwen4_w8_gemm_tc_32x32") catch null) else null;
++            const w8_gemm_tc_m16_fn: ?C.Function = if (g.projection) |*pr| (pr.module.function("tf_qwen4_w8_gemm_tc_m16") catch null) else null;
++            var w8_ptrs: std.AutoHashMapUnmanaged(u64, W8Entry) = .empty;
++            errdefer w8_ptrs.deinit(a);
++            if (ep.dense_w8 and w8_gemv_fn != null) {
++                const fill_eye_fn = g.projection.?.module.function("tf_qwen4_fill_eye_bf16") catch null;
++                const quant_w8_fn = g.projection.?.module.function("tf_qwen4_quant_w8_transpose") catch null;
++                if (fill_eye_fn != null and quant_w8_fn != null) {
++                    var max_k: usize = 0;
++                    var max_kn: usize = 0;
++                    var it2 = matrices.valueIterator();
++                    while (it2.next()) |m| {
++                        const mn: usize = @intCast(m.params.n);
++                        const mk: usize = @intCast(m.params.k);
++                        if (m.exl3_halves == 16 and mn < c.vocab and (mk & 15) == 0 and (mn & 3) == 0 and m.weight.len >= mn * mk and m.biases.len >= mn * 2) {
++                            if (mk > max_k) max_k = mk;
++                            if (mk * mn > max_kn) max_kn = mk * mn;
++                        }
++                    }
++                    if (max_k > 0 and max_kn > 0) {
++                        var eye_buf = try C.DeviceBuffer.alloc(driver, 128 * max_k * 2);
++                        defer eye_buf.free();
++                        var wt_buf = try C.DeviceBuffer.alloc(driver, max_kn * 2);
++                        defer wt_buf.free();
++                        var converted: usize = 0;
++                        var it3 = matrices.valueIterator();
++                        while (it3.next()) |m| {
++                            const mn: usize = @intCast(m.params.n);
++                            const mk: usize = @intCast(m.params.k);
++                            if (m.exl3_halves == 16 and mn < c.vocab and (mk & 15) == 0 and (mn & 3) == 0 and m.weight.len >= mn * mk and m.biases.len >= mn * 2) {
++                                const w_exl3 = weight(m.*);
++                                var k0: usize = 0;
++                                while (k0 < mk) : (k0 += 128) {
++                                    const chunk = @min(mk - k0, 128);
++                                    const total_el = chunk * mk;
++                                    var ea: C.Args = .{};
++                                    ea.add(eye_buf.ptr);
++                                    ea.add(@as(c_int, @intCast(chunk)));
++                                    ea.add(@as(c_int, @intCast(mk)));
++                                    ea.add(@as(c_int, @intCast(k0)));
++                                    try C.launch.launch(fill_eye_fn.?, .{ .grid = .{ .x = @intCast((total_el + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &ea);
++                                    try dense.decode(g.backend.stream, w_exl3, eye_buf.ptr, .bf16, chunk, wt_buf.ptr + k0 * mn * 2, .bf16);
++                                }
++                                var qa: C.Args = .{};
++                                qa.add(wt_buf.ptr);
++                                qa.add(m.weight.ptr);
++                                qa.add(m.biases.ptr);
++                                qa.add(@as(c_int, @intCast(mn)));
++                                qa.add(@as(c_int, @intCast(mk)));
++                                try C.launch.launch(quant_w8_fn.?, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, g.backend.stream, &qa);
++                                try w8_ptrs.put(a, m.weight.ptr, .{ .w = m.weight.ptr, .s = m.biases.ptr });
++                                converted += 1;
++                            }
++                        }
++                        try g.backend.stream.synchronize();
++                        std.log.info("qwen4-exl3: de-trellised {d} 8-bit dense matrices in-place to W8A16 INT8", .{converted});
+                     }
+                 }
+-                layer.* = try U.layer(&u, a, c.hidden, c.intermediate, cudaCodebook(c.quant.exl3_codebook), 0, 0, projects[0], projects[1], projects[2]);
+             }
+-            var matrices_iter = matrices.valueIterator();
+-            while (matrices_iter.next()) |matrix| {
+-                if (matrix.exl3_halves != 0) try dense.reserve(g.backend.stream, weight(matrix.*));
++
++            var local_head_w8_ptr: u64 = 0;
++            var local_head_w8_scales: ?C.DeviceBuffer = null;
++            errdefer if (local_head_w8_scales) |*b| b.free();
++            if (ep.dense_w8 and head_sharded and w8_gemv_fn != null and (head_shard_n & 3) == 0 and (c.hidden & 15) == 0) {
++                const fill_eye_fn = g.projection.?.module.function("tf_qwen4_fill_eye_bf16") catch null;
++                const quant_w8_fn = g.projection.?.module.function("tf_qwen4_quant_w8_transpose") catch null;
++                if (fill_eye_fn != null and quant_w8_fn != null) {
++                    var it_h = matrices.valueIterator();
++                    while (it_h.next()) |m| {
++                        const mn: usize = @intCast(m.params.n);
++                        const mk: usize = @intCast(m.params.k);
++                        if (m.exl3_halves == 16 and mn == c.vocab and mk == c.hidden and m.weight.len >= head_shard_n * mk) {
++                            var eye_buf = try C.DeviceBuffer.alloc(driver, 128 * mk * 2);
++                            defer eye_buf.free();
++                            var wt_buf = try C.DeviceBuffer.alloc(driver, mk * head_shard_n * 2);
++                            defer wt_buf.free();
++                            var sc_buf = try C.DeviceBuffer.alloc(driver, head_shard_n * 2);
++                            errdefer sc_buf.free();
++                            const w0 = try weight(m.*).columns(0, @intCast(head_shard_n));
++                            var k0: usize = 0;
++                            while (k0 < mk) : (k0 += 128) {
++                                const chunk = @min(mk - k0, 128);
++                                var ea: C.Args = .{};
++                                ea.add(eye_buf.ptr);
++                                ea.add(@as(c_int, @intCast(chunk)));
++                                ea.add(@as(c_int, @intCast(mk)));
++                                ea.add(@as(c_int, @intCast(k0)));
++                                try C.launch.launch(fill_eye_fn.?, .{ .grid = .{ .x = @intCast((chunk * mk + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &ea);
++                                try dense.decode(g.backend.stream, w0, eye_buf.ptr, .bf16, chunk, wt_buf.ptr + k0 * head_shard_n * 2, .bf16);
++                            }
++                            var qa: C.Args = .{};
++                            qa.add(wt_buf.ptr);
++                            qa.add(m.weight.ptr);
++                            qa.add(sc_buf.ptr);
++                            qa.add(@as(c_int, @intCast(head_shard_n)));
++                            qa.add(@as(c_int, @intCast(mk)));
++                            try C.launch.launch(quant_w8_fn.?, .{ .grid = .{ .x = @intCast(head_shard_n) }, .block = .{ .x = 256 } }, g.backend.stream, &qa);
++                            try g.backend.stream.synchronize();
++                            local_head_w8_ptr = m.weight.ptr;
++                            local_head_w8_scales = sc_buf;
++                            std.log.info("qwen4-exl3: de-trellised primary lm_head shard ({d}x{d}) in-place to W8A16 INT8", .{ head_shard_n, mk });
++                            break;
++                        }
++                    }
++                }
+             }
+-            try g.backend.drain();
+-            return .{ .a = a, .upload = u, .dense = dense, .experts = experts, .layers = layers, .storage = storage, .scratch = try E.scratch(storage.ptr, m, rows, c.top_k), .route = try g.activation.?.module.function("q4_route"), .mix = try g.activation.?.module.function("q4_mix_exl3") };
++
++            const n_parts: usize = if (multi) (ep.world - 1) + (if (local_n > 0) @as(usize, 1) else 0) else 0;
++            var peer_partials: ?C.DeviceBuffer = if (multi)
++                try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, n_parts, try std.math.mul(usize, try std.math.mul(usize, rows, c.hidden), 4)))
++            else
++                null;
++            errdefer if (peer_partials) |*b| b.free();
++
++            var head_stage: ?C.DeviceBuffer = if (head_sharded and multi)
++                try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, ep.world - 1, try std.math.mul(usize, try std.math.mul(usize, head_max_rows, head_shard_n), 2)))
++            else
++                null;
++            errdefer if (head_stage) |*b| b.free();
++            var head_am_vals: ?C.DeviceBuffer = if (head_sharded and multi)
++                try C.DeviceBuffer.alloc(driver, ep.world * 64 * 4)
++            else
++                null;
++            errdefer if (head_am_vals) |*b| b.free();
++            var head_am_ids: ?C.DeviceBuffer = if (head_sharded and multi)
++                try C.DeviceBuffer.alloc(driver, ep.world * 64 * 4)
++            else
++                null;
++            errdefer if (head_am_ids) |*b| b.free();
++
++            var peers_list: []Peer = &.{};
++            if (multi) {
++                peers_list = try a.alloc(Peer, ep.world - 1);
++                var peers_inited: usize = 0;
++                errdefer {
++                    for (peers_list[0..peers_inited]) |*peer| peer.deinit(a);
++                    a.free(peers_list);
++                    if (primary_ctx) |pc| pc.makeCurrent() catch {};
++                }
++                for (1..ep.world) |idx| {
++                    const p_count = ep.counts[idx];
++                    if (p_count == 0) return error.Qwen4RoutedLayer;
++                    var p_ctx = try C.Context.init(driver, ep.ordinals[idx]);
++                    errdefer p_ctx.deinit();
++                    const p0 = primary_ctx orelse return error.Qwen4DeviceContext;
++                    try p_ctx.enablePeerAccess(p0);
++                    try p0.enablePeerAccess(&p_ctx);
++                    for (peers_list[0..peers_inited]) |*prev| {
++                        p_ctx.enablePeerAccess(&prev.ctx) catch {};
++                        prev.ctx.enablePeerAccess(&p_ctx) catch {};
++                    }
++                    try p_ctx.makeCurrent();
++
++                    var p_stream = try C.Stream.init(driver, false);
++                    errdefer p_stream.deinit();
++                    var p_ev = try C.Event.init(driver, false);
++                    errdefer p_ev.deinit();
++                    var p_hc = try C.Module.load(driver, C.kernels.qwen4_hc);
++                    errdefer p_hc.unload();
++                    const p_loc = try p_hc.function("q4_localize_ids");
++                    const p_scatter = try p_hc.function("q4_scatter_rows");
++                    var p_exp = try E.Experts.load(driver);
++                    errdefer p_exp.unload();
++                    var p_plan_mod: ?C.Module = if (ep.items_mode > 0) try C.Module.load(driver, C.kernels.experts) else null;
++                    errdefer if (p_plan_mod) |*m| m.unload();
++                    const p_router: ?G.Router = if (p_plan_mod) |m| try G.Router.resolve(m) else null;
++
++                    var p_up: U.Uploader = .{ .d = driver, .gpa = a, .slab = slab, .max_buffers = total_layer_slots * p_count * 3 + total_layer_slots * 16 };
++                    errdefer p_up.deinit();
++                    const p_layers = try uploadSlice(&p_up, a, r, c, ep.bases[idx], p_count, p);
++                    errdefer a.free(p_layers);
++
++                    var p_mtp: ?E.Layer = null;
++                    if (has_mtp) {
++                        var temp = std.heap.ArenaAllocator.init(a);
++                        defer temp.deinit();
++                        p_mtp = try uploadOneLayer(&p_up, a, temp.allocator(), r, c, "mtp.layers.0", ep.bases[idx], p_count, p);
++                    }
++
++                    const pm = geometry(c, p_count);
++                    var p_storage = try C.DeviceBuffer.alloc(driver, try E.fusedBytes(pm, rows, c.top_k));
++                    errdefer p_storage.free();
++                    const p_scratch = try E.fusedScratch(p_storage.ptr, pm, rows, c.top_k);
++                    var p_plan_buf: ?C.DeviceBuffer = if (ep.items_mode > 0)
++                        try C.DeviceBuffer.alloc(driver, planBytes(p_count, rows, c.top_k))
++                    else
++                        null;
++                    errdefer if (p_plan_buf) |*b| b.free();
++                    const p_plan: ?G.Plan = if (p_plan_buf) |b| planAt(b.ptr, p_count, rows, c.top_k) else null;
++
++                    var p_in = try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, rows, c.hidden), 2));
++                    errdefer p_in.free();
++                    var p_ids = try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), 4));
++                    errdefer p_ids.free();
++                    var p_wts = try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, rows, c.top_k), 2));
++                    errdefer p_wts.free();
++                    var p_partial = try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, rows, c.hidden), 4));
++                    errdefer p_partial.free();
++
++                    var p_dense: ?C.exl3.Dense = null;
++                    errdefer if (p_dense) |*d| d.unload();
++                    var p_proj_mod: ?C.Module = null;
++                    errdefer if (p_proj_mod) |*m| m.unload();
++                    var p_w8_gemv: ?C.Function = null;
++                    var p_w8_gemv_m16: ?C.Function = null;
++                    var p_w8_gemm_tc: ?C.Function = null;
++                    var p_w8_gemm_tc_32: ?C.Function = null;
++                    var p_w8_gemm_tc_m16: ?C.Function = null;
++                    var p_head_t: ?C.DeviceBuffer = null;
++                    errdefer if (p_head_t) |*b| b.free();
++                    var p_head_suh: ?C.DeviceBuffer = null;
++                    errdefer if (p_head_suh) |*b| b.free();
++                    var p_head_svh: ?C.DeviceBuffer = null;
++                    errdefer if (p_head_svh) |*b| b.free();
++                    var p_head_scales: ?C.DeviceBuffer = null;
++                    errdefer if (p_head_scales) |*b| b.free();
++                    var p_head_w8_ready: bool = false;
++                    var p_head_out: ?C.DeviceBuffer = null;
++                    errdefer if (p_head_out) |*b| b.free();
++                    var p_head_w: ?C.exl3.Weight = null;
++                    const p_argmax_shard: ?C.Function = if (head_sharded) (p_hc.function("q4_argmax_shard_bf16") catch null) else null;
++                    var p_am_vals: ?C.DeviceBuffer = null;
++                    errdefer if (p_am_vals) |*b| b.free();
++                    var p_am_ids: ?C.DeviceBuffer = null;
++                    errdefer if (p_am_ids) |*b| b.free();
++                    const p_head_off = idx * head_shard_n;
++
++                    if (head_sharded) {
++                        var pd = try C.exl3.Dense.load(driver);
++                        errdefer pd.unload();
++                        const hs = try uploadHeadShard(driver, a, r, c, p_head_off, head_shard_n, p);
++                        p_head_t = hs.trellis;
++                        p_head_suh = hs.suh;
++                        p_head_svh = hs.svh;
++                        p_head_w = hs.w;
++                        try pd.reserve(p_stream, hs.w);
++                        p_dense = pd;
++                        p_head_out = try C.DeviceBuffer.alloc(driver, try std.math.mul(usize, try std.math.mul(usize, head_max_rows, head_shard_n), 2));
++                        p_am_vals = try C.DeviceBuffer.alloc(driver, 64 * 4);
++                        p_am_ids = try C.DeviceBuffer.alloc(driver, 64 * 4);
++                        if (ep.dense_w8 and hs.w.halves == 16 and (head_shard_n & 3) == 0 and (c.hidden & 15) == 0 and hs.trellis.len >= head_shard_n * c.hidden) {
++                            var proj_m = try C.Module.load(driver, C.kernels.qwen4_projection);
++                            errdefer proj_m.unload();
++                            const f_eye = proj_m.function("tf_qwen4_fill_eye_bf16") catch null;
++                            const f_q = proj_m.function("tf_qwen4_quant_w8_transpose") catch null;
++                            const f_g8 = proj_m.function("tf_qwen4_w8_gemv_fast") catch null;
++                            const f_g16 = proj_m.function("tf_qwen4_w8_gemv_m16") catch null;
++                            const f_tc = proj_m.function("tf_qwen4_w8_gemm_tc") catch null;
++                            const f_tc_32 = proj_m.function("tf_qwen4_w8_gemm_tc_32x32") catch null;
++                            const f_tc_m16 = proj_m.function("tf_qwen4_w8_gemm_tc_m16") catch null;
++                            if (f_eye != null and f_q != null and f_g8 != null) {
++                                const mk = c.hidden;
++                                var eye_buf = try C.DeviceBuffer.alloc(driver, 128 * mk * 2);
++                                defer eye_buf.free();
++                                var wt_buf = try C.DeviceBuffer.alloc(driver, mk * head_shard_n * 2);
++                                defer wt_buf.free();
++                                var sc_buf = try C.DeviceBuffer.alloc(driver, head_shard_n * 2);
++                                errdefer sc_buf.free();
++                                var k0: usize = 0;
++                                while (k0 < mk) : (k0 += 128) {
++                                    const chunk = @min(mk - k0, 128);
++                                    var ea: C.Args = .{};
++                                    ea.add(eye_buf.ptr);
++                                    ea.add(@as(c_int, @intCast(chunk)));
++                                    ea.add(@as(c_int, @intCast(mk)));
++                                    ea.add(@as(c_int, @intCast(k0)));
++                                    try C.launch.launch(f_eye.?, .{ .grid = .{ .x = @intCast((chunk * mk + 255) / 256) }, .block = .{ .x = 256 } }, p_stream, &ea);
++                                    try p_dense.?.decode(p_stream, hs.w, eye_buf.ptr, .bf16, chunk, wt_buf.ptr + k0 * head_shard_n * 2, .bf16);
++                                }
++                                var qa: C.Args = .{};
++                                qa.add(wt_buf.ptr);
++                                qa.add(p_head_t.?.ptr);
++                                qa.add(sc_buf.ptr);
++                                qa.add(@as(c_int, @intCast(head_shard_n)));
++                                qa.add(@as(c_int, @intCast(mk)));
++                                try C.launch.launch(f_q.?, .{ .grid = .{ .x = @intCast(head_shard_n) }, .block = .{ .x = 256 } }, p_stream, &qa);
++                                try p_stream.synchronize();
++                                p_head_scales = sc_buf;
++                                p_w8_gemv = f_g8;
++                                p_w8_gemv_m16 = f_g16;
++                                p_w8_gemm_tc = f_tc;
++                                p_w8_gemm_tc_32 = f_tc_32;
++                                p_w8_gemm_tc_m16 = f_tc_m16;
++                                p_head_w8_ready = true;
++                                p_proj_mod = proj_m;
++                            } else {
++                                proj_m.unload();
++                            }
++                        }
++                    }
++
++                    try p_ctx.synchronize();
++
++                    peers_list[peers_inited] = .{
++                        .ctx = p_ctx,
++                        .stream = p_stream,
++                        .ev_done = p_ev,
++                        .hc_mod = p_hc,
++                        .localize = p_loc,
++                        .scatter_rows = p_scatter,
++                        .experts = p_exp,
++                        .plan_mod = p_plan_mod,
++                        .router = p_router,
++                        .upload = p_up,
++                        .layers = p_layers,
++                        .mtp_layer = p_mtp,
++                        .storage = p_storage,
++                        .scratch = p_scratch,
++                        .plan_buf = p_plan_buf,
++                        .plan = p_plan,
++                        .in_buf = p_in,
++                        .ids_buf = p_ids,
++                        .wts_buf = p_wts,
++                        .partial_out = p_partial,
++                        .dense = p_dense,
++                        .proj_mod = p_proj_mod,
++                        .w8_gemv = p_w8_gemv,
++                        .w8_gemv_m16 = p_w8_gemv_m16,
++                        .w8_gemm_tc = p_w8_gemm_tc,
++                        .w8_gemm_tc_32 = p_w8_gemm_tc_32,
++                        .w8_gemm_tc_m16 = p_w8_gemm_tc_m16,
++                        .head_trellis = p_head_t,
++                        .head_suh = p_head_suh,
++                        .head_svh = p_head_svh,
++                        .head_scales = p_head_scales,
++                        .head_w8_ready = p_head_w8_ready,
++                        .head_out = p_head_out,
++                        .head_w = p_head_w,
++                        .argmax_shard = p_argmax_shard,
++                        .head_am_vals = p_am_vals,
++                        .head_am_ids = p_am_ids,
++                        .head_col_offset = p_head_off,
++                        .base = @intCast(ep.bases[idx]),
++                        .count = @intCast(p_count),
++                    };
++                    peers_inited += 1;
++                }
++                if (primary_ctx) |pc| try pc.makeCurrent();
++                std.log.info("qwen4-exl3 EP active: world={d} gpus={any} split={any} mtp={} head_shard={} items={d} wide={}", .{
++                    ep.world, ep.ordinals[0..ep.world], ep.counts[0..ep.world], has_mtp, head_sharded, ep.items_mode, ep.wide_tile,
++                });
++            } else {
++                std.log.info("qwen4-exl3 single-GPU: mtp={} items={d} wide={}", .{ has_mtp, ep.items_mode, ep.wide_tile });
++            }
++
++            return .{
++                .a = a,
++                .primary_ctx = primary_ctx,
++                .dims = c.hidden,
++                .vocab = c.vocab,
++                .total_experts = c.experts,
++                .top_k = c.top_k,
++                .codebook = cudaCodebook(c.quant.exl3_codebook),
++                .local_base = @intCast(ep.bases[0]),
++                .local_count = @intCast(local_n),
++                .items_mode = ep.items_mode,
++                .wide_tile = ep.wide_tile,
++                .p2p_kv = ep.p2p_kv,
++                .direct_partial = ep.direct_partial,
++                .head_sharded = head_sharded,
++                .w8_gemv = w8_gemv_fn,
++                .w8_gemv_m16 = w8_gemv_m16_fn,
++                .w8_gemm_tc = w8_gemm_tc_fn,
++                .w8_gemm_tc_32 = w8_gemm_tc_32_fn,
++                .w8_gemm_tc_m16 = w8_gemm_tc_m16_fn,
++                .w8_ptrs = w8_ptrs,
++                .argmax_shard_fn = argmax_shard_fn,
++                .argmax_merge_fn = argmax_merge_fn,
++                .head_am_vals = head_am_vals,
++                .head_am_ids = head_am_ids,
++                .local_head_w8_ptr = local_head_w8_ptr,
++                .local_head_w8_scales = local_head_w8_scales,
++                .head_stage = head_stage,
++                .peer_partials = peer_partials,
++                .head_shard_n = head_shard_n,
++                .head_max_rows = head_max_rows,
++                .upload = u,
++                .dense = dense,
++                .experts = experts,
++                .plan_mod = plan_mod,
++                .router = router,
++                .layers = layers,
++                .mtp_layer = mtp_layer,
++                .storage = storage,
++                .scratch = scratch,
++                .plan_buf = plan_buf,
++                .plan = plan_val,
++                .local_ids = local_ids,
++                .local_head_out = local_head_out,
++                .ev_route = ev_route,
++                .route = route_fn,
++                .mix = mix_fn,
++                .mix_partials = mix_partials_fn,
++                .localize = localize_fn,
++                .scatter_rows = scatter_fn,
++                .peers = peers_list,
++            };
+         }
+ 
+         pub fn deinit(s: *Self) void {
++            for (s.peers) |*peer| peer.deinit(s.a);
++            s.a.free(s.peers);
++            if (s.primary_ctx) |pc| pc.makeCurrent() catch {};
++            if (s.ev_route) |*ev| ev.deinit();
++            if (s.head_am_ids) |*b| b.free();
++            if (s.head_am_vals) |*b| b.free();
++            if (s.peer_partials) |*b| b.free();
++            if (s.head_stage) |*b| b.free();
++            if (s.local_head_w8_scales) |*b| b.free();
++            if (s.local_head_out) |*b| b.free();
++            if (s.local_ids) |*b| b.free();
++            if (s.plan_buf) |*b| b.free();
+             s.storage.free();
+-            s.a.free(s.layers);
+-            s.experts.unload();
++            if (s.layers.len > 0) s.a.free(s.layers);
++            if (s.plan_mod) |*m| m.unload();
++            if (s.experts) |*e| e.unload();
++            if (s.hc_w8_scales) |*b| b.free();
++            if (s.mtp_w8_buf) |*b| b.free();
++            s.w8_ptrs.deinit(s.a);
+             s.dense.unload();
+             s.upload.deinit();
+         }
+ 
++        pub fn removeW8Ptr(s: *Self, ptr: u64) void {
++            _ = s.w8_ptrs.remove(ptr);
++        }
++
++        pub fn allocKv(s: *Self, len: usize) !C.DeviceBuffer {
++            const p0 = s.primary_ctx orelse return error.Qwen4DeviceContext;
++            const driver = p0.d;
++            var best_idx: i32 = -1;
++            var best_free: usize = 0;
++            try p0.makeCurrent();
++            if (p0.memInfo()) |mi| {
++                const p0_res: usize = if (s.peers.len <= 1) (1200 << 20) else (2000 << 20);
++                best_free = mi.free -| p0_res;
++            } else |_| {}
++            for (s.peers, 0..) |*peer, idx| {
++                try peer.ctx.makeCurrent();
++                if (peer.ctx.memInfo()) |mi| {
++                    const eff = mi.free -| (256 << 20);
++                    if (eff > best_free) {
++                        best_free = eff;
++                        best_idx = @intCast(idx);
++                    }
++                } else |_| {}
++            }
++            if (best_idx >= 0) {
++                const pidx: usize = @intCast(best_idx);
++                try s.peers[pidx].ctx.makeCurrent();
++                const buf = C.DeviceBuffer.alloc(driver, len) catch |err| {
++                    try p0.makeCurrent();
++                    return err;
++                };
++                try p0.makeCurrent();
++                std.log.info("qwen4-exl3 P2P KV: allocated {d} MiB on peer #{d}", .{ len >> 20, pidx + 1 });
++                return buf;
++            }
++            try p0.makeCurrent();
++            const buf = try C.DeviceBuffer.alloc(driver, len);
++            std.log.info("qwen4-exl3 P2P KV: allocated {d} MiB on primary GPU", .{ len >> 20 });
++            return buf;
++        }
++
+         fn weight(matrix: anytype) C.exl3.Weight {
+             const n: usize = @intCast(matrix.params.n);
+             const k: usize = @intCast(matrix.params.k);
+@@ -139,19 +1077,773 @@ pub fn Weights(comptime C: type) type {
+             return .{ .trellis = matrix.weight.ptr, .suh = matrix.scales.ptr, .svh = matrix.biases.ptr, .k = @intCast(k), .n = @intCast(n), .halves = matrix.exl3_halves, .codebook = cudaCodebook(matrix.exl3_codebook), .stride_k = strides.k, .stride_nb = strides.nb };
+         }
+ 
++        fn launchScatter(f: C.Function, stream: C.Stream, src: u64, dst: u64, rows: usize, src_cols: usize, dst_cols: usize, col_offset: usize) !void {
++            const src_vcols: usize = src_cols / 8;
++            const dst_vcols: usize = dst_cols / 8;
++            const vcol_offset: usize = col_offset / 8;
++            var args: C.Args = .{};
++            args.add(src);
++            args.add(dst);
++            args.add(@as(i32, @intCast(rows)));
++            args.add(@as(i32, @intCast(src_vcols)));
++            args.add(@as(i32, @intCast(dst_vcols)));
++            args.add(@as(i32, @intCast(vcol_offset)));
++            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((src_vcols + 255) / 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
++        }
++
++        fn denseRun(d: *C.exl3.Dense, stream: C.Stream, w: C.exl3.Weight, x_addr: u64, rows: usize, y_addr: u64) !void {
++            if (rows > 16) {
++                try d.prompt(stream, w, x_addr, .bf16, rows, y_addr, .bf16);
++            } else {
++                try d.decode(stream, w, x_addr, .bf16, rows, y_addr, .bf16);
++            }
++        }
++
++        fn launchW8(f8: C.Function, fm16: ?C.Function, ftc: ?C.Function, ftc_32: ?C.Function, ftc_m16: ?C.Function, stream: C.Stream, x_addr: u64, w_ptr: u64, s_ptr: u64, y_addr: u64, rows: usize, n: usize, k: usize, out_stride: usize) !void {
++            var wa: C.Args = .{};
++            wa.add(x_addr);
++            wa.add(w_ptr);
++            wa.add(s_ptr);
++            wa.add(y_addr);
++            wa.add(@as(c_int, @intCast(rows)));
++            wa.add(@as(c_int, @intCast(n)));
++            wa.add(@as(c_int, @intCast(k)));
++            wa.add(@as(c_int, @intCast(out_stride)));
++            if (rows <= 32 and ((rows >= 4 and n >= 1024) or (rows >= 9 and n >= 512)) and ftc_m16 != null and (k & 127) == 0) {
++                try C.launch.launch(ftc_m16.?, .{ .grid = .{ .x = @intCast((n + 31) / 32), .y = @intCast((rows + 15) / 16) }, .block = .{ .x = 128 } }, stream, &wa);
++            } else if (rows > 16 and ftc != null and (k & 31) == 0) {
++                if (n <= 256 and rows <= 32 and fm16 != null) {
++                    try C.launch.launch(fm16.?, .{ .grid = .{ .x = @intCast((n + 3) / 4), .y = @intCast((rows + 15) / 16) }, .block = .{ .x = 128 } }, stream, &wa);
++                } else if (rows <= 32 and ftc_32 != null) {
++                    try C.launch.launch(ftc_32.?, .{ .grid = .{ .x = @intCast((n + 31) / 32), .y = @intCast((rows + 31) / 32) }, .block = .{ .x = 128 } }, stream, &wa);
++                } else {
++                    try C.launch.launch(ftc.?, .{ .grid = .{ .x = @intCast((n + 63) / 64), .y = @intCast((rows + 63) / 64) }, .block = .{ .x = 128 } }, stream, &wa);
++                }
++            } else if (rows > 8 and fm16 != null) {
++                try C.launch.launch(fm16.?, .{ .grid = .{ .x = @intCast((n + 3) / 4), .y = @intCast((rows + 15) / 16) }, .block = .{ .x = 128 } }, stream, &wa);
++            } else {
++                try C.launch.launch(f8, .{ .grid = .{ .x = @intCast((n + 3) / 4), .y = @intCast((rows + 7) / 8) }, .block = .{ .x = 128 } }, stream, &wa);
++            }
++        }
++
++        pub fn launchW8Raw(s: *const Self, stream: C.Stream, x_addr: u64, w_ptr: u64, s_ptr: u64, y_addr: u64, rows: usize, n: usize, k: usize, out_stride: usize) !bool {
++            const f8 = s.w8_gemv orelse return false;
++            try launchW8(f8, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, w_ptr, s_ptr, y_addr, rows, n, k, out_stride);
++            return true;
++        }
++
++        pub fn quantizeHcW8(s: *Self, g: anytype, model: anytype) !void {
++            const proc = @import("sys").environment.Process{};
++            if (proc.get("TF_QWEN4_HC_W8")) |raw| {
++                const t = std.mem.trim(u8, raw, " \t\r\n");
++                if (std.mem.eql(u8, t, "0")) return;
++            }
++            if (s.w8_gemv == null or g.hcn_downact_w8 == null or g.hcn_upmix_w8 == null or s.hc_w8_scales != null) return;
++            const quant_fn = g.projection.?.module.function("tf_qwen4_quant_bf16_w8_row") catch return;
++            const p0 = s.primary_ctx orelse return;
++            try p0.makeCurrent();
++            const driver = p0.d;
++            const stream = g.backend.stream;
++
++            var total_n: usize = 0;
++            var max_nk: usize = 0;
++            for (model.layers) |layer| {
++                inline for (.{ layer.attention, layer.mlp }) |hc| {
++                    inline for (.{ hc.down, hc.up }) |m| {
++                        const mn: usize = @intCast(m.params.n);
++                        const mk: usize = @intCast(m.params.k);
++                        if (m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                            ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                            (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                        {
++                            total_n += mn;
++                            if (mn * mk > max_nk) max_nk = mn * mk;
++                        }
++                    }
++                }
++            }
++            inline for (.{ model.readout.down, model.readout.up }) |m| {
++                const mn: usize = @intCast(m.params.n);
++                const mk: usize = @intCast(m.params.k);
++                if (m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                    ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                    (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                {
++                    total_n += mn;
++                    if (mn * mk > max_nk) max_nk = mn * mk;
++                }
++            }
++            if (total_n == 0 or max_nk == 0) return;
++
++            var sc_buf = C.DeviceBuffer.alloc(driver, total_n * 2) catch return;
++            errdefer sc_buf.free();
++            var tmp_w8 = C.DeviceBuffer.alloc(driver, max_nk) catch return;
++            defer tmp_w8.free();
++
++            var converted: usize = 0;
++            var sc_off: usize = 0;
++            for (model.layers) |layer| {
++                inline for (.{ layer.attention, layer.mlp }) |hc| {
++                    inline for (.{ hc.down, hc.up }) |m| {
++                        const mn: usize = @intCast(m.params.n);
++                        const mk: usize = @intCast(m.params.k);
++                        if (m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                            ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                            (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                        {
++                            const dst_s = sc_buf.ptr + sc_off * 2;
++                            sc_off += mn;
++                            var qa: C.Args = .{};
++                            qa.add(m.weight.ptr);
++                            qa.add(tmp_w8.ptr);
++                            qa.add(dst_s);
++                            qa.add(@as(c_int, @intCast(mn)));
++                            qa.add(@as(c_int, @intCast(mk)));
++                            qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                            try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                            try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
++                            try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                            converted += 1;
++                        }
++                    }
++                }
++            }
++            inline for (.{ model.readout.down, model.readout.up }) |m| {
++                const mn: usize = @intCast(m.params.n);
++                const mk: usize = @intCast(m.params.k);
++                if (m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                    ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                    (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                {
++                    const dst_s = sc_buf.ptr + sc_off * 2;
++                    sc_off += mn;
++                    var qa: C.Args = .{};
++                    qa.add(m.weight.ptr);
++                    qa.add(tmp_w8.ptr);
++                    qa.add(dst_s);
++                    qa.add(@as(c_int, @intCast(mn)));
++                    qa.add(@as(c_int, @intCast(mk)));
++                    qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                    try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                    try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
++                    try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                    converted += 1;
++                }
++            }
++            try stream.synchronize();
++            s.hc_w8_scales = sc_buf;
++            std.log.info("qwen4-exl3: quantized {d} HC matrices in-place to W8A16 INT8 ({d} KiB scales)", .{ converted, (sc_off * 2) >> 10 });
++        }
++
++        pub fn headArgmax(s: *Self, stream: C.Stream, x: anytype, out_u32: anytype) !bool {
++            return s.headArgmaxWithTp(stream, @as(?*anyopaque, null), x, out_u32);
++        }
++
++        pub fn headArgmaxWithTp(s: *Self, stream: C.Stream, tp_opt: anytype, x: anytype, out_u32: anytype) !bool {
++            if (!s.head_sharded or s.peers.len == 0 or s.local_head_w8_ptr == 0) return false;
++            const am_shard = s.argmax_shard_fn orelse return false;
++            const am_merge = s.argmax_merge_fn orelse return false;
++            const am_vals = s.head_am_vals orelse return false;
++            const am_ids = s.head_am_ids orelse return false;
++            const rows = x.rows;
++            if (rows == 0 or rows > 64 or rows > s.head_max_rows) return false;
++            for (s.peers) |*peer| {
++                if (!peer.head_w8_ready or peer.argmax_shard == null or peer.head_am_vals == null or peer.head_am_ids == null) return false;
++            }
++            const x_addr = try x.buffer.at(x.offset);
++            const out_addr = try out_u32.buffer.at(out_u32.offset);
++            const in_bytes = rows * s.dims * 2;
++            const use_p2p = blk_ha: {
++                if (@TypeOf(tp_opt) != ?*anyopaque) {
++                    if (tp_opt) |tp| break :blk_ha tp.in_graph_capture;
++                }
++                break :blk_ha false;
++            };
++            if (use_p2p) {
++                const tp = tp_opt.?;
++                var dsts: [3]u64 = @splat(0);
++                for (s.peers, 0..) |*peer, pidx| dsts[pidx] = peer.in_buf.ptr;
++                try tp.p2pBcastBytes(x_addr, in_bytes, dsts);
++                for (s.peers, 0..) |*peer, pidx| {
++                    try peer.ctx.makeCurrent();
++                    try tp.p2pWaitOne(pidx + 1, 0);
++                    const p_out = peer.head_out.?.ptr;
++                    try launchW8(peer.w8_gemv.?, peer.w8_gemv_m16, peer.w8_gemm_tc, peer.w8_gemm_tc_32, peer.w8_gemm_tc_m16, peer.stream, peer.in_buf.ptr, peer.head_trellis.?.ptr, peer.head_scales.?.ptr, p_out, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                    var sa: C.Args = .{};
++                    sa.add(p_out);
++                    sa.add(@as(u32, @intCast(s.head_shard_n)));
++                    sa.add(@as(u32, @intCast(peer.head_col_offset)));
++                    sa.add(peer.head_am_vals.?.ptr);
++                    sa.add(peer.head_am_ids.?.ptr);
++                    try C.launch.launch(peer.argmax_shard.?, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, peer.stream, &sa);
++                    try tp.p2pPushAmSignal(pidx + 1, 0, peer.head_am_vals.?.ptr, peer.head_am_ids.?.ptr, am_vals.ptr + (pidx + 1) * rows * 4, am_ids.ptr + (pidx + 1) * rows * 4, rows);
++                }
++                if (s.primary_ctx) |pc| try pc.makeCurrent();
++                const l_dst = s.local_head_out.?.ptr;
++                try launchW8(s.w8_gemv.?, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, s.local_head_w8_ptr, s.local_head_w8_scales.?.ptr, l_dst, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                var sa0: C.Args = .{};
++                sa0.add(l_dst);
++                sa0.add(@as(u32, @intCast(s.head_shard_n)));
++                sa0.add(@as(u32, 0));
++                sa0.add(am_vals.ptr);
++                sa0.add(am_ids.ptr);
++                try C.launch.launch(am_shard, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &sa0);
++                try tp.p2pWaitPeers();
++                var ma: C.Args = .{};
++                ma.add(am_vals.ptr);
++                ma.add(am_ids.ptr);
++                ma.add(@as(c_int, @intCast(1 + s.peers.len)));
++                ma.add(@as(c_int, @intCast(rows)));
++                ma.add(out_addr);
++                try C.launch.launch(am_merge, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, stream, &ma);
++                return true;
++            }
++            const ev = s.ev_route.?;
++            try ev.record(stream);
++
++            for (s.peers, 0..) |*peer, pidx| {
++                try peer.ctx.makeCurrent();
++                try peer.stream.wait(ev);
++                try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(peer.in_buf.ptr, x_addr, in_bytes, peer.stream.handle), "cuMemcpyDtoDAsync_amx");
++                const p_out = peer.head_out.?.ptr;
++                try launchW8(peer.w8_gemv.?, peer.w8_gemv_m16, peer.w8_gemm_tc, peer.w8_gemm_tc_32, peer.w8_gemm_tc_m16, peer.stream, peer.in_buf.ptr, peer.head_trellis.?.ptr, peer.head_scales.?.ptr, p_out, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                var sa: C.Args = .{};
++                sa.add(p_out);
++                sa.add(@as(u32, @intCast(s.head_shard_n)));
++                sa.add(@as(u32, @intCast(peer.head_col_offset)));
++                sa.add(peer.head_am_vals.?.ptr);
++                sa.add(peer.head_am_ids.?.ptr);
++                try C.launch.launch(peer.argmax_shard.?, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, peer.stream, &sa);
++                try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(am_vals.ptr + (pidx + 1) * rows * 4, peer.head_am_vals.?.ptr, rows * 4, peer.stream.handle), "cuMemcpyDtoDAsync_amv");
++                try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(am_ids.ptr + (pidx + 1) * rows * 4, peer.head_am_ids.?.ptr, rows * 4, peer.stream.handle), "cuMemcpyDtoDAsync_ami");
++                try peer.ev_done.record(peer.stream);
++            }
++
++            if (s.primary_ctx) |pc| try pc.makeCurrent();
++            const l_dst = s.local_head_out.?.ptr;
++            try launchW8(s.w8_gemv.?, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, s.local_head_w8_ptr, s.local_head_w8_scales.?.ptr, l_dst, rows, s.head_shard_n, s.dims, s.head_shard_n);
++            var sa0: C.Args = .{};
++            sa0.add(l_dst);
++            sa0.add(@as(u32, @intCast(s.head_shard_n)));
++            sa0.add(@as(u32, 0));
++            sa0.add(am_vals.ptr);
++            sa0.add(am_ids.ptr);
++            try C.launch.launch(am_shard, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 1024 } }, stream, &sa0);
++
++            for (s.peers) |*peer| {
++                try stream.wait(peer.ev_done);
++            }
++            var ma: C.Args = .{};
++            ma.add(am_vals.ptr);
++            ma.add(am_ids.ptr);
++            ma.add(@as(c_int, @intCast(1 + s.peers.len)));
++            ma.add(@as(c_int, @intCast(rows)));
++            ma.add(out_addr);
++            try C.launch.launch(am_merge, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, stream, &ma);
++            return true;
++        }
++
+         pub fn project(s: *Self, stream: C.Stream, matrix: anytype, x: anytype, y: anytype) !void {
+-            try s.dense.decode(stream, weight(matrix), try x.buffer.at(x.offset), .bf16, x.rows, try y.buffer.at(y.offset), .bf16);
++            return s.projectWithTp(stream, @as(?*anyopaque, null), matrix, x, y);
++        }
++
++        pub fn projectWithTp(s: *Self, stream: C.Stream, tp_opt: anytype, matrix: anytype, x: anytype, y: anytype) !void {
++            const rows = x.rows;
++            const x_addr = try x.buffer.at(x.offset);
++            const y_addr = try y.buffer.at(y.offset);
++
++            if (s.head_sharded and s.peers.len > 0 and matrix.params.n == s.vocab and matrix.params.k == s.dims) {
++                var r_off: usize = 0;
++                while (r_off < rows) {
++                    const c_rows = @min(rows - r_off, s.head_max_rows);
++                    try s.projectHeadSharded(stream, tp_opt, matrix, x_addr + r_off * s.dims * 2, y_addr + r_off * s.vocab * 2, c_rows);
++                    r_off += c_rows;
++                }
++                return;
++            }
++
++            if (s.w8_gemv) |f| {
++                if (s.w8_ptrs.get(matrix.weight.ptr)) |ent| {
++                    const mn: usize = @intCast(matrix.params.n);
++                    try launchW8(f, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, ent.w, ent.s, y_addr, rows, mn, @intCast(matrix.params.k), mn);
++                    return;
++                }
++            }
++            try denseRun(&s.dense, stream, weight(matrix), x_addr, rows, y_addr);
++        }
++
++        fn projectHeadSharded(s: *Self, stream: C.Stream, tp_opt: anytype, matrix: anytype, x_addr: u64, y_addr: u64, rows: usize) !void {
++                const in_bytes = rows * s.dims * 2;
++                const shard_bytes = rows * s.head_shard_n * 2;
++                const use_p2p = blk_p2p: {
++                    if (@TypeOf(tp_opt) != ?*anyopaque) {
++                        if (tp_opt) |tp| break :blk_p2p tp.in_graph_capture;
++                    }
++                    break :blk_p2p false;
++                };
++
++                if (use_p2p) {
++                    const tp = tp_opt.?;
++                    var dsts: [3]u64 = @splat(0);
++                    for (s.peers, 0..) |*peer, pidx| dsts[pidx] = peer.in_buf.ptr;
++                    try tp.p2pBcastBytes(x_addr, in_bytes, dsts);
++                    for (s.peers, 0..) |*peer, pidx| {
++                        try peer.ctx.makeCurrent();
++                        try tp.p2pWaitOne(pidx + 1, 0);
++                        const p_out = peer.head_out.?.ptr;
++                        if (peer.head_w8_ready) {
++                            try launchW8(peer.w8_gemv.?, peer.w8_gemv_m16, peer.w8_gemm_tc, peer.w8_gemm_tc_32, peer.w8_gemm_tc_m16, peer.stream, peer.in_buf.ptr, peer.head_trellis.?.ptr, peer.head_scales.?.ptr, p_out, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                        } else {
++                            try denseRun(&peer.dense.?, peer.stream, peer.head_w.?, peer.in_buf.ptr, rows, p_out);
++                        }
++                        const dst_gpu0 = if (rows == 1) (y_addr + peer.head_col_offset * 2) else (s.head_stage.?.ptr + pidx * shard_bytes);
++                        try tp.p2pPushSignal(pidx + 1, 0, p_out, dst_gpu0, shard_bytes);
++                    }
++                    if (s.primary_ctx) |pc| try pc.makeCurrent();
++                    const l_dst = if (rows == 1) y_addr else s.local_head_out.?.ptr;
++                    if (s.local_head_w8_ptr != 0 and s.w8_gemv != null) {
++                        try launchW8(s.w8_gemv.?, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, s.local_head_w8_ptr, s.local_head_w8_scales.?.ptr, l_dst, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                    } else {
++                        const w0 = try weight(matrix).columns(0, @intCast(s.head_shard_n));
++                        try denseRun(&s.dense, stream, w0, x_addr, rows, l_dst);
++                    }
++                    if (rows > 1) {
++                        try launchScatter(s.scatter_rows.?, stream, l_dst, y_addr, rows, s.head_shard_n, s.vocab, 0);
++                    }
++                    try tp.p2pWaitPeers();
++                    if (rows > 1) {
++                        for (s.peers, 0..) |*peer, pidx| {
++                            const stage_src = s.head_stage.?.ptr + pidx * shard_bytes;
++                            try launchScatter(s.scatter_rows.?, stream, stage_src, y_addr, rows, s.head_shard_n, s.vocab, peer.head_col_offset);
++                        }
++                    }
++                    return;
++                }
++
++                const ev = s.ev_route.?;
++                try ev.record(stream);
++
++                for (s.peers, 0..) |*peer, pidx| {
++                    try peer.ctx.makeCurrent();
++                    try peer.stream.wait(ev);
++                    try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(peer.in_buf.ptr, x_addr, in_bytes, peer.stream.handle), "cuMemcpyDtoDAsync");
++                    const p_out = peer.head_out.?.ptr;
++                    if (peer.head_w8_ready) {
++                        try launchW8(peer.w8_gemv.?, peer.w8_gemv_m16, peer.w8_gemm_tc, peer.w8_gemm_tc_32, peer.w8_gemm_tc_m16, peer.stream, peer.in_buf.ptr, peer.head_trellis.?.ptr, peer.head_scales.?.ptr, p_out, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                    } else {
++                        try denseRun(&peer.dense.?, peer.stream, peer.head_w.?, peer.in_buf.ptr, rows, p_out);
++                    }
++                    if (rows == 1) {
++                        try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(y_addr + peer.head_col_offset * 2, p_out, s.head_shard_n * 2, peer.stream.handle), "cuMemcpyDtoDAsync");
++                    } else {
++                        const stage_dst = s.head_stage.?.ptr + pidx * shard_bytes;
++                        try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(stage_dst, p_out, shard_bytes, peer.stream.handle), "cuMemcpyDtoDAsync");
++                    }
++                    try peer.ev_done.record(peer.stream);
++                }
++
++                if (s.primary_ctx) |pc| try pc.makeCurrent();
++                const l_dst = if (rows == 1) y_addr else s.local_head_out.?.ptr;
++                if (s.local_head_w8_ptr != 0 and s.w8_gemv != null) {
++                    try launchW8(s.w8_gemv.?, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, s.local_head_w8_ptr, s.local_head_w8_scales.?.ptr, l_dst, rows, s.head_shard_n, s.dims, s.head_shard_n);
++                } else {
++                    const w0 = try weight(matrix).columns(0, @intCast(s.head_shard_n));
++                    try denseRun(&s.dense, stream, w0, x_addr, rows, l_dst);
++                }
++                if (rows > 1) {
++                    try launchScatter(s.scatter_rows.?, stream, l_dst, y_addr, rows, s.head_shard_n, s.vocab, 0);
++                }
++
++                for (s.peers, 0..) |*peer, pidx| {
++                    try stream.wait(peer.ev_done);
++                    if (rows > 1) {
++                        const stage_src = s.head_stage.?.ptr + pidx * shard_bytes;
++                        try launchScatter(s.scatter_rows.?, stream, stage_src, y_addr, rows, s.head_shard_n, s.vocab, peer.head_col_offset);
++                    }
++                }
++        }
++
++        pub fn deTrellisExtra(s: *Self, g: anytype, matrices: anytype) !void {
++            if (s.w8_gemv == null) return;
++            const p0 = s.primary_ctx orelse return;
++            try p0.makeCurrent();
++            const driver = p0.d;
++            const fill_eye_fn = g.projection.?.module.function("tf_qwen4_fill_eye_bf16") catch return;
++            const quant_w8_fn = g.projection.?.module.function("tf_qwen4_quant_w8_transpose") catch return;
++            var allow_hc_w8 = (g.hcn_downact_w8 != null and g.hcn_upmix_w8 != null);
++            if (allow_hc_w8) {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_HC_W8")) |raw| {
++                    const t = std.mem.trim(u8, raw, " \t\r\n");
++                    if (std.mem.eql(u8, t, "0")) allow_hc_w8 = false;
++                }
++            }
++            const quant_hc_fn: ?C.Function = if (allow_hc_w8) (g.projection.?.module.function("tf_qwen4_quant_bf16_w8_row") catch null) else null;
++            var max_k: usize = 0;
++            var max_kn: usize = 0;
++            var total_bytes: usize = 0;
++            var it = matrices.valueIterator();
++            while (it.next()) |m| {
++                const mn: usize = @intCast(m.params.n);
++                const mk: usize = @intCast(m.params.k);
++                if (m.exl3_halves != 0 and mn < s.vocab and (mk & 15) == 0 and (mn & 3) == 0) {
++                    if (mk > max_k) max_k = mk;
++                    if (mk * mn > max_kn) max_kn = mk * mn;
++                    total_bytes += align256(mn * mk) + align256(mn * 2);
++                } else if (quant_hc_fn != null and m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                    ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                    (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                {
++                    if (mk * mn > max_kn) max_kn = mk * mn;
++                    total_bytes += align256(mn * 2);
++                }
++            }
++            if (max_k == 0 or max_kn == 0 or total_bytes == 0) return;
++            var mtp_slab = C.DeviceBuffer.alloc(driver, total_bytes) catch return;
++            errdefer mtp_slab.free();
++            var eye_buf = try C.DeviceBuffer.alloc(driver, 128 * max_k * 2);
++            defer eye_buf.free();
++            var wt_buf = try C.DeviceBuffer.alloc(driver, max_kn * 2);
++            defer wt_buf.free();
++            var converted: usize = 0;
++            var hc_converted: usize = 0;
++            var off: usize = 0;
++            var it2 = matrices.valueIterator();
++            while (it2.next()) |m| {
++                const mn: usize = @intCast(m.params.n);
++                const mk: usize = @intCast(m.params.k);
++                if (m.exl3_halves != 0 and mn < s.vocab and (mk & 15) == 0 and (mn & 3) == 0) {
++                    const w_exl3 = weight(m.*);
++                    try s.dense.reserve(g.backend.stream, w_exl3);
++                    var k0: usize = 0;
++                    while (k0 < mk) : (k0 += 128) {
++                        const chunk = @min(mk - k0, 128);
++                        const total_el = chunk * mk;
++                        var ea: C.Args = .{};
++                        ea.add(eye_buf.ptr);
++                        ea.add(@as(c_int, @intCast(chunk)));
++                        ea.add(@as(c_int, @intCast(mk)));
++                        ea.add(@as(c_int, @intCast(k0)));
++                        try C.launch.launch(fill_eye_fn, .{ .grid = .{ .x = @intCast((total_el + 255) / 256) }, .block = .{ .x = 256 } }, g.backend.stream, &ea);
++                        try s.dense.decode(g.backend.stream, w_exl3, eye_buf.ptr, .bf16, chunk, wt_buf.ptr + k0 * mn * 2, .bf16);
++                    }
++                    const dst_w = mtp_slab.ptr + off;
++                    off += align256(mn * mk);
++                    const dst_s = mtp_slab.ptr + off;
++                    off += align256(mn * 2);
++                    var qa: C.Args = .{};
++                    qa.add(wt_buf.ptr);
++                    qa.add(dst_w);
++                    qa.add(dst_s);
++                    qa.add(@as(c_int, @intCast(mn)));
++                    qa.add(@as(c_int, @intCast(mk)));
++                    try C.launch.launch(quant_w8_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, g.backend.stream, &qa);
++                    try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = dst_w, .s = dst_s });
++                    converted += 1;
++                } else if (quant_hc_fn != null and m.exl3_halves == 0 and (m.params.format == .bf16 or m.params.format == .f16) and
++                    ((mn == 256 and mk == 8192) or (mn == 8192 and mk == 256)) and
++                    (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
++                {
++                    const dst_s = mtp_slab.ptr + off;
++                    off += align256(mn * 2);
++                    var qa: C.Args = .{};
++                    qa.add(m.weight.ptr);
++                    qa.add(wt_buf.ptr);
++                    qa.add(dst_s);
++                    qa.add(@as(c_int, @intCast(mn)));
++                    qa.add(@as(c_int, @intCast(mk)));
++                    qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                    try C.launch.launch(quant_hc_fn.?, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, g.backend.stream, &qa);
++                    try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, wt_buf.ptr, mn * mk, g.backend.stream.handle), "cuMemcpyDtoDAsync_mtphcw8");
++                    try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                    hc_converted += 1;
++                }
++            }
++            try g.backend.stream.synchronize();
++            if (s.mtp_w8_buf) |*old_b| old_b.free();
++            s.mtp_w8_buf = mtp_slab;
++            std.log.info("qwen4-exl3: de-trellised {d} MTP dense + {d} MTP HC matrices ({d} MiB) to W8A16 INT8", .{ converted, hc_converted, total_bytes >> 20 });
++        }
++
++        pub fn projectStrided(s: *Self, stream: C.Stream, matrix: anytype, x: anytype, out_addr: u64, out_stride: usize) !bool {
++            if (s.w8_gemv) |f| {
++                if (s.w8_ptrs.get(matrix.weight.ptr)) |ent| {
++                    const x_addr = try x.buffer.at(x.offset);
++                    try launchW8(f, s.w8_gemv_m16, s.w8_gemm_tc, s.w8_gemm_tc_32, s.w8_gemm_tc_m16, stream, x_addr, ent.w, ent.s, out_addr, x.rows, @intCast(matrix.params.n), @intCast(matrix.params.k), out_stride);
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        fn launchLocalize(f: C.Function, stream: C.Stream, global_ids: u64, local_ids: u64, base: u32, count: u32, n: usize) !void {
++            var args: C.Args = .{};
++            args.add(global_ids);
++            args.add(local_ids);
++            args.add(@as(i32, @intCast(base)));
++            args.add(@as(i32, @intCast(count)));
++            args.add(@as(i32, @intCast(n)));
++            try C.launch.launch(f, .{ .grid = .{ .x = @intCast((n + 255) / 256) }, .block = .{ .x = 256 } }, stream, &args);
++        }
++
++        fn makeItems(s: *const Self, router: *const ?G.Router, plan: ?G.Plan, rows: usize) ?E.Items {
++            if (s.items_mode == 0) return null;
++            if (s.items_mode == 1 and rows <= 16) return null;
++            if (router.* == null or plan == null) return null;
++            const use_wide = s.wide_tile and s.codebook == .mul1 and rows >= 128;
++            return .{
++                .router = &(router.*.?),
++                .plan = plan.?,
++                .tile = if (use_wide) 32 else 16,
++                .reject_invalid = true,
++            };
+         }
+ 
+         pub fn forward(s: *Self, stream: C.Stream, layer: usize, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) !void {
+-            const l = s.layers[layer];
++            return s.forwardImpl(stream, layer, false, @as(?*anyopaque, null), x, logits, shared_gate, shared, picks, weights, y);
++        }
++
++        pub fn forwardWithTp(s: *Self, stream: C.Stream, layer: usize, tp_opt: anytype, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) !void {
++            return s.forwardImpl(stream, layer, false, tp_opt, x, logits, shared_gate, shared, picks, weights, y);
++        }
++
++        pub fn mtpForward(s: *Self, stream: C.Stream, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) !void {
++            return s.forwardImpl(stream, 0, true, @as(?*anyopaque, null), x, logits, shared_gate, shared, picks, weights, y);
++        }
++
++        pub fn mtpForwardWithTp(s: *Self, stream: C.Stream, tp_opt: anytype, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) !void {
++            return s.forwardImpl(stream, 0, true, tp_opt, x, logits, shared_gate, shared, picks, weights, y);
++        }
++
++        fn forwardImpl(s: *Self, stream: C.Stream, layer: usize, is_mtp: bool, tp_opt: anytype, x: anytype, logits: anytype, shared_gate: anytype, shared: anytype, picks: anytype, weights: anytype, y: anytype) !void {
+             const rows = x.rows;
+-            const in = try routing.bind(x, rows, l.dims, .bf16);
++            const in = try routing.bind(x, rows, s.dims, .bf16);
+             const ids = try routing.bind(picks, rows, s.scratch.slots, .i32);
+             const w = try routing.bind(weights, rows, s.scratch.slots, .bf16);
+-            try routing.dispatchRoute(C, s.route, stream, try routing.bind(logits, rows, l.experts, .bf16), ids, w, rows);
+-            try s.experts.runSlots(stream, l, in.addr, l.dims, .bf16, ids.addr, rows, s.scratch);
+-            try routing.dispatchMix(C, s.mix, stream, .{ .addr = s.scratch.y, .elements = 0 }, w, try routing.bind(shared, rows, l.dims, .bf16), try routing.bind(shared_gate, rows, 1, .bf16), try routing.bind(y, rows, l.dims, .bf16), rows, l.dims);
++            try routing.dispatchRoute(C, s.route, stream, try routing.bind(logits, rows, s.total_experts, .bf16), ids, w, rows);
++
++            if (s.peers.len == 0) {
++                const l = if (is_mtp) (s.mtp_layer orelse return error.Qwen4RoutedLayer) else s.layers[layer];
++                const it = s.makeItems(&s.router, s.plan, rows);
++                try s.experts.?.runWith(stream, l, in.addr, s.dims, .bf16, ids.addr, 0, rows, 0, s.scratch, 0, it);
++                try routing.dispatchMix(C, s.mix, stream, .{ .addr = s.scratch.y, .elements = 0 }, w, try routing.bind(shared, rows, s.dims, .bf16), try routing.bind(shared_gate, rows, 1, .bf16), try routing.bind(y, rows, s.dims, .bf16), rows, s.dims);
++                return;
++            }
++
++            const n_picks = rows * s.scratch.slots;
++            const in_bytes = rows * s.dims * 2;
++            const part_elems = rows * s.dims;
++            const part_bytes = part_elems * 4;
++            const use_local_reduce = s.mix_partials != null and s.peer_partials != null;
++            const partials_base: u64 = if (use_local_reduce) s.peer_partials.?.ptr else 0;
++            const use_p2p = blk_moe_p2p: {
++                if (@TypeOf(tp_opt) != ?*anyopaque and use_local_reduce) {
++                    if (tp_opt) |tp| break :blk_moe_p2p (tp.in_graph_capture or (!is_mtp and tp.useReplHc()));
++                }
++                break :blk_moe_p2p false;
++            };
++
++            if (use_p2p) {
++                const tp = tp_opt.?;
++                const sg = try routing.bind(shared_gate, rows, 1, .bf16);
++                if (is_mtp) {
++                    const yo = try routing.bind(y, rows, s.dims, .bf16);
++                    const sh = try routing.bind(shared, rows, s.dims, .bf16);
++                    var xdsts: [3]u64 = @splat(0);
++                    for (s.peers, 0..) |*peer, pidx| xdsts[pidx] = peer.in_buf.ptr;
++                    try tp.p2pBcastMoe(in.addr, ids.addr, w.addr, 0, in_bytes, n_picks, 0, xdsts);
++                    for (s.peers, 0..) |*peer, pidx| {
++                        const pl = peer.mtp_layer orelse return error.Qwen4RoutedLayer;
++                        try peer.ctx.makeCurrent();
++                        try tp.p2pWaitOne(pidx + 1, 0);
++                        const pit = s.makeItems(&peer.router, peer.plan, rows);
++                        const fused_grp = (pit == null and peer.count <= 256);
++                        const g_ids = tp.ranks[pidx + 1].moe_ids;
++                        const g_wts = tp.ranks[pidx + 1].moe_wts;
++                        if (!fused_grp) try launchLocalize(peer.localize, peer.stream, g_ids, peer.ids_buf.ptr, peer.base, peer.count, n_picks);
++                        try peer.experts.runLocalWeighted(peer.stream, pl, peer.in_buf.ptr, s.dims, .bf16, if (fused_grp) g_ids else 0, peer.base, peer.ids_buf.ptr, g_wts, rows, peer.partial_out.ptr, peer.scratch, pit);
++                        try tp.p2pPushSignal(pidx + 1, 0, peer.partial_out.ptr, partials_base + pidx * part_bytes, part_bytes);
++                    }
++                    if (s.primary_ctx) |pc| try pc.makeCurrent();
++                    if (s.local_count > 0) {
++                        const ll = s.mtp_layer orelse return error.Qwen4RoutedLayer;
++                        const l_ids = s.local_ids.?;
++                        const lit = s.makeItems(&s.router, s.plan, rows);
++                        const fused_grp = (lit == null and s.local_count <= 256);
++                        if (!fused_grp) try launchLocalize(s.localize.?, stream, ids.addr, l_ids.ptr, s.local_base, s.local_count, n_picks);
++                        try s.experts.?.runLocalWeighted(stream, ll, in.addr, s.dims, .bf16, if (fused_grp) ids.addr else 0, s.local_base, l_ids.ptr, w.addr, rows, partials_base + s.peers.len * part_bytes, s.scratch, lit);
++                    }
++                    try tp.p2pWaitPeers();
++                    const n_parts: c_int = @intCast(s.peers.len + (if (s.local_count > 0) @as(usize, 1) else 0));
++                    var ma: C.Args = .{};
++                    ma.add(partials_base);
++                    ma.add(n_parts);
++                    ma.add(@as(c_int, @intCast(part_elems)));
++                    ma.add(sh.addr);
++                    ma.add(sg.addr);
++                    ma.add(yo.addr);
++                    ma.add(@as(u32, @intCast(s.dims)));
++                    try C.launch.launch(s.mix_partials.?, .{ .grid = .{ .x = @intCast((s.dims + 255) / 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &ma);
++                    return;
++                }
++                if (tp.useReplHc()) {
++                    for (s.peers, 0..) |*peer, pidx| {
++                        const pl = peer.layers[layer];
++                        const r = pidx + 1;
++                        const rk = &tp.ranks[r];
++                        try peer.ctx.makeCurrent();
++                        try routing.dispatchRoute(C, rk.route_fn, peer.stream, .{ .addr = rk.moe_logits, .elements = @intCast(rows * s.total_experts) }, .{ .addr = rk.moe_ids, .elements = @intCast(n_picks) }, .{ .addr = rk.moe_wts, .elements = @intCast(n_picks) }, rows);
++                        const pit = s.makeItems(&peer.router, peer.plan, rows);
++                        const fused_grp = (pit == null and peer.count <= 256);
++                        if (!fused_grp) try launchLocalize(peer.localize, peer.stream, rk.moe_ids, peer.ids_buf.ptr, peer.base, peer.count, n_picks);
++                        try peer.experts.runLocalWeighted(peer.stream, pl, rk.x_in, s.dims, .bf16, if (fused_grp) rk.moe_ids else 0, peer.base, peer.ids_buf.ptr, rk.moe_wts, rows, peer.partial_out.ptr, peer.scratch, pit);
++                        try tp.launchSharedOnRank(r, layer, rk.x_in, rows);
++                        try tp.launchFuseMoePeer(r, peer.partial_out.ptr, rk.local_sh_bf16, rk.moe_sg, rk.local_part_bf16, rows, s.dims);
++                        try tp.p2pAllgatherPush(r, rk.local_part_bf16, rows, tp.ar_buf_idx);
++                    }
++                    if (s.primary_ctx) |pc| try pc.makeCurrent();
++                    if (s.local_count > 0) {
++                        const ll = s.layers[layer];
++                        const l_ids = s.local_ids.?;
++                        const lit = s.makeItems(&s.router, s.plan, rows);
++                        const fused_grp = (lit == null and s.local_count <= 256);
++                        if (!fused_grp) try launchLocalize(s.localize.?, stream, ids.addr, l_ids.ptr, s.local_base, s.local_count, n_picks);
++                        try s.experts.?.runLocalWeighted(stream, ll, in.addr, s.dims, .bf16, if (fused_grp) ids.addr else 0, s.local_base, l_ids.ptr, w.addr, rows, partials_base + s.peers.len * part_bytes, s.scratch, lit);
++                    }
++                    try tp.launchSharedOnRank(0, layer, in.addr, rows);
++                    const routed0: u64 = if (s.local_count > 0) (partials_base + s.peers.len * part_bytes) else 0;
++                    try tp.launchFuseMoePeer(0, routed0, tp.tp_sh_partials.ptr, sg.addr, tp.ranks[0].local_part_bf16, rows, s.dims);
++                    try tp.p2pAllgatherPush(0, tp.ranks[0].local_part_bf16, rows, tp.ar_buf_idx);
++                    return;
++                }
++                const sh_bytes = rows * s.dims * 2;
++                const yo = try routing.bind(y, rows, s.dims, .bf16);
++                var xdsts: [3]u64 = @splat(0);
++                for (s.peers, 0..) |*peer, pidx| xdsts[pidx] = peer.in_buf.ptr;
++                try tp.p2pBcastMoe(in.addr, ids.addr, w.addr, sg.addr, in_bytes, n_picks, rows, xdsts);
++
++                for (s.peers, 0..) |*peer, pidx| {
++                    const pl = peer.layers[layer];
++                    try peer.ctx.makeCurrent();
++                    try tp.p2pWaitOne(pidx + 1, 0);
++                    const pit = s.makeItems(&peer.router, peer.plan, rows);
++                    const fused_grp = (pit == null and peer.count <= 256);
++                    const g_ids = tp.ranks[pidx + 1].moe_ids;
++                    const g_wts = tp.ranks[pidx + 1].moe_wts;
++                    if (!fused_grp) try launchLocalize(peer.localize, peer.stream, g_ids, peer.ids_buf.ptr, peer.base, peer.count, n_picks);
++                    try peer.experts.runLocalWeighted(peer.stream, pl, peer.in_buf.ptr, s.dims, .bf16, if (fused_grp) g_ids else 0, peer.base, peer.ids_buf.ptr, g_wts, rows, peer.partial_out.ptr, peer.scratch, pit);
++                    try tp.launchSharedOnRank(pidx + 1, layer, peer.in_buf.ptr, rows);
++                    const rk = &tp.ranks[pidx + 1];
++                    try tp.p2pFuseMoEPushSignal(
++                        pidx + 1, 0,
++                        peer.partial_out.ptr, rk.local_sh_bf16, rk.moe_sg,
++                        rk.local_part_bf16, tp.tp_bf16_partials.ptr + (pidx + 1) * sh_bytes,
++                        rows, s.dims,
++                    );
++                }
++
++                if (s.primary_ctx) |pc| try pc.makeCurrent();
++                if (s.local_count > 0) {
++                    const ll = s.layers[layer];
++                    const l_ids = s.local_ids.?;
++                    const lit = s.makeItems(&s.router, s.plan, rows);
++                    const fused_grp = (lit == null and s.local_count <= 256);
++                    if (!fused_grp) try launchLocalize(s.localize.?, stream, ids.addr, l_ids.ptr, s.local_base, s.local_count, n_picks);
++                    try s.experts.?.runLocalWeighted(stream, ll, in.addr, s.dims, .bf16, if (fused_grp) ids.addr else 0, s.local_base, l_ids.ptr, w.addr, rows, partials_base + s.peers.len * part_bytes, s.scratch, lit);
++                }
++                try tp.launchSharedOnRank(0, layer, in.addr, rows);
++                const routed0: u64 = if (s.local_count > 0) (partials_base + s.peers.len * part_bytes) else 0;
++                try tp.launchFuseMoePeer(0, routed0, tp.tp_sh_partials.ptr, sg.addr, tp.tp_bf16_partials.ptr, rows, s.dims);
++                try tp.p2pWaitSumBf16(yo.addr, rows);
++                return;
++            }
++
++            const use_tp_sh = (@TypeOf(tp_opt) != ?*anyopaque and !is_mtp and use_local_reduce and tp_opt != null);
++            const sg_addr: u64 = if (use_local_reduce) (try routing.bind(shared_gate, rows, 1, .bf16)).addr else 0;
++
++            const ev_route = s.ev_route.?;
++            try ev_route.record(stream);
++
++            for (s.peers, 0..) |*peer, pidx| {
++                const pl = if (is_mtp) (peer.mtp_layer orelse return error.Qwen4RoutedLayer) else peer.layers[layer];
++                try peer.ctx.makeCurrent();
++                try peer.stream.wait(ev_route);
++                try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(peer.in_buf.ptr, in.addr, in_bytes, peer.stream.handle), "cuMemcpyDtoDAsync");
++                const pit = s.makeItems(&peer.router, peer.plan, rows);
++                if (use_local_reduce) {
++                    const fused_grp = (pit == null and peer.count <= 256);
++                    if (!fused_grp) try launchLocalize(peer.localize, peer.stream, ids.addr, peer.ids_buf.ptr, peer.base, peer.count, n_picks);
++                    try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(peer.wts_buf.ptr, w.addr, n_picks * 2, peer.stream.handle), "cuMemcpyDtoDAsync");
++                    if (use_tp_sh) {
++                        const tp = tp_opt.?;
++                        const rk = &tp.ranks[pidx + 1];
++                        const sh_bytes = rows * s.dims * 2;
++                        try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(rk.moe_sg, sg_addr, rows * 2, peer.stream.handle), "cuMemcpyDtoDAsync");
++                        try peer.experts.runLocalWeighted(peer.stream, pl, peer.in_buf.ptr, s.dims, .bf16, if (fused_grp) ids.addr else 0, peer.base, peer.ids_buf.ptr, peer.wts_buf.ptr, rows, peer.partial_out.ptr, peer.scratch, pit);
++                        try tp.launchSharedOnRank(pidx + 1, layer, peer.in_buf.ptr, rows);
++                        try tp.launchFuseMoePeer(pidx + 1, peer.partial_out.ptr, rk.local_sh_bf16, rk.moe_sg, rk.local_part_bf16, rows, s.dims);
++                        try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(tp.tp_bf16_partials.ptr + (pidx + 1) * sh_bytes, rk.local_part_bf16, sh_bytes, peer.stream.handle), "cuMemcpyDtoDAsync");
++                    } else {
++                        const stage_local = (!s.direct_partial or rows > 1);
++                        const dst_part = if (!stage_local) (partials_base + pidx * part_bytes) else peer.partial_out.ptr;
++                        try peer.experts.runLocalWeighted(peer.stream, pl, peer.in_buf.ptr, s.dims, .bf16, if (fused_grp) ids.addr else 0, peer.base, peer.ids_buf.ptr, peer.wts_buf.ptr, rows, dst_part, peer.scratch, pit);
++                        if (stage_local) {
++                            try peer.ctx.d.check(peer.ctx.d.api.cuMemcpyDtoDAsync_v2(partials_base + pidx * part_bytes, peer.partial_out.ptr, part_bytes, peer.stream.handle), "cuMemcpyDtoDAsync");
++                        }
++                    }
++                } else {
++                    try launchLocalize(peer.localize, peer.stream, ids.addr, peer.ids_buf.ptr, peer.base, peer.count, n_picks);
++                    try peer.experts.runWith(peer.stream, pl, peer.in_buf.ptr, s.dims, .bf16, peer.ids_buf.ptr, 0, rows, 0, peer.scratch, s.scratch.y, pit);
++                }
++                try peer.ev_done.record(peer.stream);
++            }
++
++            if (s.primary_ctx) |pc| try pc.makeCurrent();
++            if (s.local_count > 0) {
++                const ll = if (is_mtp) (s.mtp_layer orelse return error.Qwen4RoutedLayer) else s.layers[layer];
++                const l_ids = s.local_ids.?;
++                const lit = s.makeItems(&s.router, s.plan, rows);
++                if (use_local_reduce) {
++                    const fused_grp = (lit == null and s.local_count <= 256);
++                    if (!fused_grp) try launchLocalize(s.localize.?, stream, ids.addr, l_ids.ptr, s.local_base, s.local_count, n_picks);
++                    try s.experts.?.runLocalWeighted(stream, ll, in.addr, s.dims, .bf16, if (fused_grp) ids.addr else 0, s.local_base, l_ids.ptr, w.addr, rows, partials_base + s.peers.len * part_bytes, s.scratch, lit);
++                } else {
++                    try launchLocalize(s.localize.?, stream, ids.addr, l_ids.ptr, s.local_base, s.local_count, n_picks);
++                    try s.experts.?.runWith(stream, ll, in.addr, s.dims, .bf16, l_ids.ptr, 0, rows, 0, s.scratch, s.scratch.y, lit);
++                }
++            }
++            if (use_tp_sh) {
++                const tp = tp_opt.?;
++                try tp.launchSharedOnRank(0, layer, in.addr, rows);
++                const routed0: u64 = if (s.local_count > 0) (partials_base + s.peers.len * part_bytes) else 0;
++                try tp.launchFuseMoePeer(0, routed0, tp.tp_sh_partials.ptr, sg_addr, tp.tp_bf16_partials.ptr, rows, s.dims);
++            }
++
++            for (s.peers) |*peer| {
++                try stream.wait(peer.ev_done);
++            }
++
++            if (use_local_reduce) {
++                const n_parts: c_int = @intCast(s.peers.len + (if (s.local_count > 0) @as(usize, 1) else 0));
++                const yo = try routing.bind(y, rows, s.dims, .bf16);
++                if (use_tp_sh) {
++                    const tp = tp_opt.?;
++                    try tp.sumBf16(yo.addr, tp.world, rows);
++                } else {
++                    const sh = try routing.bind(shared, rows, s.dims, .bf16);
++                    var ma: C.Args = .{};
++                    ma.add(partials_base);
++                    ma.add(n_parts);
++                    ma.add(@as(c_int, @intCast(part_elems)));
++                    ma.add(sh.addr);
++                    ma.add(sg_addr);
++                    ma.add(yo.addr);
++                    ma.add(@as(u32, @intCast(s.dims)));
++                    try C.launch.launch(s.mix_partials.?, .{ .grid = .{ .x = @intCast((s.dims + 255) / 256), .y = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &ma);
++                }
++            } else {
++                try routing.dispatchMix(C, s.mix, stream, .{ .addr = s.scratch.y, .elements = 0 }, w, try routing.bind(shared, rows, s.dims, .bf16), try routing.bind(shared_gate, rows, 1, .bf16), try routing.bind(y, rows, s.dims, .bf16), rows, s.dims);
++            }
+         }
+     };
+ }

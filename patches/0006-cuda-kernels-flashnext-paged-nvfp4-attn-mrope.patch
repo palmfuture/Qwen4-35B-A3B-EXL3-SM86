@@ -1,0 +1,2128 @@
+# Paged NVFP4 QSA attention, sparse index, and 3D M-RoPE CUDA kernels
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Adds Shared Paged NVFP4 QSA attention (ptok=256), sparse index kernels, CUDA 3D M-RoPE ([11,11,10]) for prefill/decode, and CUDA Graph dispatch.
+# Files (2): zig/kernels/cuda/flashnext_attn.cu, zig/src/families/flashnext/forward_graph.zig
+
+diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
+index 45ddf68f..6a8edf44 100644
+--- a/zig/kernels/cuda/flashnext_attn.cu
++++ b/zig/kernels/cuda/flashnext_attn.cu
+@@ -3,6 +3,8 @@
+ // glue.py and attention.py's arithmetic and bf16 rounding points; the attention dots on mma tiles, K ascending.
+ 
+ #include <cuda_bf16.h>
++#include <cuda_fp8.h>
++#include "kv_fp8.cuh"
+ #include "flashnext_pdl.cuh"
+ #include <math.h>
+ #include <stdint.h>
+@@ -45,7 +47,7 @@ __device__ __forceinline__ int partner(int d, int half) {
+ using namespace fn_attn;
+ 
+ __device__ __forceinline__ int media_pos(int pos, int d, int half, const int* rope3, int n, int delta) {
+-    if (!rope3) return pos;
++    if (!rope3) return pos + delta;
+     const int axis = (d < half ? d : d - half) % 3;
+     return pos < n ? rope3[axis * n + pos] : pos + delta;
+ }
+@@ -207,9 +209,10 @@ extern "C" __global__ void __launch_bounds__(128)
+ }
+ 
+ // attention._scores, program (row, 64 blocks): the heads' sum of relu(q . k) / sqrt(DI), rows past TOP (DI 128).
+-extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
+-                                                                const int* POS0, float* SC, int NB, int HI,
+-                                                                int RATIO, int TOP) { flashnext_pdl::enter();
++template <bool PAGED = false>
++__device__ __forceinline__ void fn_qsa_scores_body(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
++                                                    const int* POS0, float* SC, int NB, int HI,
++                                                    int RATIO, int TOP, Pg pg = Pg{}) {
+     constexpr int DI = 128;
+     __shared__ float qs[8][DI];
+     const int r = blockIdx.x, j = blockIdx.y;
+@@ -219,11 +222,13 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const float scale = __fsqrt_rn(static_cast<float>(DI));
++    const int per = PAGED ? (pg.ptok / RATIO) : 1;
+     uint2 raw[8];
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) {
+         const int b = j * 64 + warp * 8 + i;
+-        raw[i] = b < complete ? *reinterpret_cast<const uint2*>(POOLED + static_cast<long long>(b) * DI + 4 * lane) : make_uint2(0, 0);
++        const long long off = b < complete ? ((PAGED ? page_row(pg, b, per, DI) : static_cast<long long>(b) * DI) + 4 * lane) : 0;
++        raw[i] = b < complete ? *reinterpret_cast<const uint2*>(POOLED + off) : make_uint2(0, 0);
+     }
+ #pragma unroll
+     for (int i = 0; i < 8; ++i) {
+@@ -241,6 +246,18 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+     }
+ }
+ 
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
++                                                                const int* POS0, float* SC, int NB, int HI,
++                                                                int RATIO, int TOP) { flashnext_pdl::enter();
++    fn_qsa_scores_body<false>(IQ, POOLED, POS0, SC, NB, HI, RATIO, TOP);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_gen_paged(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
++                                                                          const int* POS0, float* SC, int NB, int HI,
++                                                                          int RATIO, int TOP, Pg pg) { flashnext_pdl::enter();
++    fn_qsa_scores_body<true>(IQ, POOLED, POS0, SC, NB, HI, RATIO, TOP, pg);
++}
++
+ // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
+ template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
+ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_bfloat16* KC,
+@@ -583,3 +600,1982 @@ extern "C" __global__ void __launch_bounds__(256)
+ }
+ 
+ #include "flashnext_attn_lanes.cuh"
++
++
++// ======================== FP8 (E4M3, 272B/row) & NVFP4 (E2M1+E4M3 blk16, 160B/row) KV Cache ========================
++namespace fn_attn {
++
++constexpr int FP8_ROW_BYTES = 272;   // 256 x e4m3 + 4B fp32 scale + 12B pad
++constexpr int NVFP4_ROW_BYTES = 160; // 128B packed e2m1 + 16B e4m3 blk scales + 4B fp32 global scale + 12B pad
++
++__device__ __forceinline__ unsigned char qkv_encode_e2m1(float q) {
++    const unsigned char sign = (q < 0.0f) ? 8u : 0u;
++    const float a = fabsf(q);
++    const unsigned char m = (a <= 0.25f) ? 0u :
++                            (a <  0.75f) ? 1u :
++                            (a <= 1.25f) ? 2u :
++                            (a <  1.75f) ? 3u :
++                            (a <= 2.50f) ? 4u :
++                            (a <  3.50f) ? 5u :
++                            (a <= 5.00f) ? 6u : 7u;
++    return sign | m;
++}
++
++__device__ __forceinline__ float qkv_decode_e2m1(unsigned char c) {
++    const unsigned int sign = (static_cast<unsigned int>(c) & 8u) << 28;
++    const unsigned int exp = (static_cast<unsigned int>(c) >> 1) & 3u;
++    const unsigned int m = static_cast<unsigned int>(c) & 1u;
++    const unsigned int mag = (exp == 0u) ? (m ? 0x3f000000u : 0u) : (((126u + exp) << 23) | (m << 22));
++    return __uint_as_float(sign | mag);
++}
++
++__device__ __forceinline__ float qkv_e4m3_to_f32(unsigned char b) {
++    const unsigned int s = (static_cast<unsigned int>(b) & 0x80u) << 24;
++    const unsigned int e = (static_cast<unsigned int>(b) >> 3) & 15u;
++    const unsigned int m = static_cast<unsigned int>(b) & 7u;
++    const unsigned int mag = (e == 0u)
++        ? __float_as_uint(static_cast<float>(m) * 0.001953125f)
++        : (((e == 15u && m == 7u) ? 0x7fc00000u : (((e + 120u) << 23) | (m << 20))));
++    return __uint_as_float(s | mag);
++}
++
++__device__ __forceinline__ unsigned int qkv_pack_bf162(float f0, float f1) {
++    const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
++    unsigned int out;
++    __builtin_memcpy(&out, &b, sizeof(out));
++    return out;
++}
++
++__device__ __forceinline__ __nv_bfloat162 qkv_e2m1x2_to_bf162(unsigned int byte8) {
++    auto nib = [](unsigned int c) -> unsigned short {
++        const unsigned int sign = (c & 8u) << 12;
++        const unsigned int exp = (c >> 1) & 3u;
++        const unsigned int m = c & 1u;
++        const unsigned int mag = (exp == 0u) ? (m ? 0x3f00u : 0u) : (((126u + exp) << 7) | (m << 6));
++        return static_cast<unsigned short>(sign | mag);
++    };
++    const unsigned int u = static_cast<unsigned int>(nib(byte8 & 15u)) | (static_cast<unsigned int>(nib((byte8 >> 4) & 15u)) << 16);
++    __nv_bfloat162 out;
++    __builtin_memcpy(&out, &u, sizeof(out));
++    return out;
++}
++
++__device__ __forceinline__ void qkv_store_nvfp4_row(float x, int d, unsigned char* row, float* scratch) {
++    // 1. Row-wide amax -> global fp32 scale so block scales stay safely in e4m3 range [2^-9, 448]
++    float amax = fabsf(x);
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
++    if ((d & 31) == 0) scratch[d >> 5] = amax;
++    __syncthreads();
++    amax = scratch[0];
++#pragma unroll
++    for (int w = 1; w < 8; ++w) amax = fmaxf(amax, scratch[w]);
++    __syncthreads();
++    const float g_s = (amax > 0.0f) ? fmaxf(__fdiv_rn(amax, 6.0f * 256.0f), 1e-6f) : 1.0f;
++    const float x_g = __fdiv_rn(x, g_s);
++
++    // 2. Per-16-element half-warp block scale in e4m3
++    float b_amax = fabsf(x_g);
++    b_amax = fmaxf(b_amax, __shfl_xor_sync(0xffffffffu, b_amax, 1));
++    b_amax = fmaxf(b_amax, __shfl_xor_sync(0xffffffffu, b_amax, 2));
++    b_amax = fmaxf(b_amax, __shfl_xor_sync(0xffffffffu, b_amax, 4));
++    b_amax = fmaxf(b_amax, __shfl_xor_sync(0xffffffffu, b_amax, 8));
++    const float bs_raw = fminf(fmaxf(__fdiv_rn(b_amax, 6.0f), 1.0f / 512.0f), 448.0f);
++    const unsigned char bs_code = __nv_cvt_float_to_fp8(bs_raw, __NV_SATFINITE, __NV_E4M3);
++    const float b_s = qkv_e4m3_to_f32(bs_code);
++
++    // 3. Quantize to 4-bit e2m1 and pack even/odd lanes into 1 byte
++    const unsigned char nib = qkv_encode_e2m1(__fdiv_rn(x_g, b_s));
++    const unsigned char partner_nib = static_cast<unsigned char>(__shfl_xor_sync(0xffffffffu, (int)nib, 1));
++    if ((d & 1) == 0) row[d >> 1] = static_cast<unsigned char>(nib | (partner_nib << 4));
++    if ((d & 15) == 0) row[128 + (d >> 4)] = bs_code;
++    if (d == 0) *reinterpret_cast<float*>(row + 144) = g_s;
++}
++
++template <int KV_MODE, bool PAGED = false>
++__device__ __forceinline__ void fn_attn_prep_qkv_body(
++    const __nv_bfloat16* P, const int* POS0,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, unsigned char* KC, unsigned char* VC,
++    __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    Pg kv_pg = Pg{}, Pg idx_pg = Pg{}, const int* rope3 = nullptr, int n_rope3 = 0, int delta = 0) {
++    __shared__ float scratch[32];
++    const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
++    const int pos = POS0[0] + r;
++    const long long row = static_cast<long long>(r) * PW;
++    if (head >= NQ + NKV + NI) {
++        const long long at = PAGED ? page_row(idx_pg, pos, idx_pg.ptok, IHD) : static_cast<long long>(pos) * IHD;
++        if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
++        return;
++    }
++    const bool index = head >= NQ + NKV;
++    const int width = index ? IHD : HD;
++    const bool live = d < width;
++    const long long src = row + (head < NQ ? head * 2 * HD : (head < NQ + NKV ? NQ * 2 * HD + (head - NQ) * HD : NQ * 2 * HD + 2 * NKV * HD + (head - NQ - NKV) * IHD));
++    const float* w = head < NQ ? QW : (head < NQ + NKV ? KW : IW);
++    const float x = live ? bf(P[src + d]) : 0.0f;
++    const float rinv = inv_rms(block_sum_serial(__fmul_rn(x, x), scratch), width, eps);
++    if (!live) return;
++    const int p = partner(d, HALF);
++    const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
++    const float xpn = rbf(__fmul_rn(__fmul_rn(bf(P[src + p]), rinv), w[p]));
++    const __nv_bfloat16 out = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(pos, d, HALF, rope3, n_rope3, delta), INV));
++    if (head < NQ) {
++        Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out;
++    } else if (!index) {
++        constexpr int RB = (KV_MODE == 1) ? FP8_ROW_BYTES : NVFP4_ROW_BYTES;
++        const long long kv_off = PAGED
++            ? (page_row(kv_pg, pos, kv_pg.ptok, NKV * RB) + static_cast<long long>(head - NQ) * RB)
++            : ((static_cast<long long>(pos) * NKV + head - NQ) * RB);
++        const float kf = __bfloat162float(out);
++        const float vf = __bfloat162float(P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d]);
++        unsigned char* kr = KC + kv_off;
++        unsigned char* vr = VC + kv_off;
++        if constexpr (KV_MODE == 1) {
++            tf_kv_fp8::quant_row<HD>(kf, d, kr, reinterpret_cast<float*>(kr + HD), scratch);
++            tf_kv_fp8::quant_row<HD>(vf, d, vr, reinterpret_cast<float*>(vr + HD), scratch);
++        } else {
++            qkv_store_nvfp4_row(kf, d, kr, scratch);
++            qkv_store_nvfp4_row(vf, d, vr, scratch);
++        }
++    } else {
++        IQ[(static_cast<long long>(r) * NI + head - NQ - NKV) * IHD + d] = out;
++    }
++}
++
++template <int KV_MODE, bool PAGED = false>
++__device__ __forceinline__ void attn_chunks_qkv(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg kv_pg = Pg{}) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    typedef __nv_bfloat16 Row[HD + 8];
++    Row* qs = reinterpret_cast<Row*>(smem_raw);
++    Row* tiles_kv = qs + QR;
++    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + TK);
++    __shared__ float red_m[4][QR], red_l[4][QR];
++    __shared__ int key_ids[TK];
++    const int r = blockIdx.x, hk = blockIdx.y, c = blockIdx.z;
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    int n = POS0[0] + r + 1;
++    bool sparse = false;
++    if (QSA) {
++        sparse = SPR[r] != 0;
++        if (sparse) n = NKR[r];
++    }
++    if (c * CH >= n) return;
++    const int start = c * CH;
++    for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
++        const int i = e / (HD / 8), v = e % (HD / 8);
++        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
++    }
++    qmm_frag::commit();
++    qmm_frag::wait<0>();
++
++    auto load_dequant = [&](int pass) {
++        const unsigned char* src = pass == 0 ? KC : VC;
++        for (int e = threadIdx.x; e < TK * 16; e += blockDim.x) {
++            const int k = e >> 4;
++            const int b = e & 15;
++            const int key = key_ids[k];
++            __nv_bfloat16* dst = &tiles_kv[k][b * 16];
++            if (key < 0) {
++                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
++            } else if constexpr (KV_MODE == 1) {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * FP8_ROW_BYTES) + static_cast<long long>(hk) * FP8_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * FP8_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const float sc = __ldg(reinterpret_cast<const float*>(row + HD));
++                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(row + b * 16));
++                const uint4 out0 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.x & 0xffu) * sc, qkv_e4m3_to_f32((qv.x >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.x >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.x >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.y & 0xffu) * sc, qkv_e4m3_to_f32((qv.y >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.y >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.y >> 24) * sc));
++                const uint4 out1 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.z & 0xffu) * sc, qkv_e4m3_to_f32((qv.z >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.z >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.z >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.w & 0xffu) * sc, qkv_e4m3_to_f32((qv.w >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.w >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.w >> 24) * sc));
++                *reinterpret_cast<uint4*>(dst) = out0;
++                *reinterpret_cast<uint4*>(dst + 8) = out1;
++            } else {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * NVFP4_ROW_BYTES) + static_cast<long long>(hk) * NVFP4_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * NVFP4_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const uint2 pk = __ldg(reinterpret_cast<const uint2*>(row + b * 8));
++                const float sc = qkv_e4m3_to_f32(__ldg(row + 128 + b)) * __ldg(reinterpret_cast<const float*>(row + 144));
++                const __nv_bfloat162 bsc = __bfloat162bfloat162(__float2bfloat16_rn(sc));
++                __nv_bfloat162 d2[8];
++                d2[0] = __hmul2(qkv_e2m1x2_to_bf162(pk.x), bsc);
++                d2[1] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 8), bsc);
++                d2[2] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 16), bsc);
++                d2[3] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 24), bsc);
++                d2[4] = __hmul2(qkv_e2m1x2_to_bf162(pk.y), bsc);
++                d2[5] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 8), bsc);
++                d2[6] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 16), bsc);
++                d2[7] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 24), bsc);
++                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d2);
++                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d2 + 4);
++            }
++        }
++    };
++
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++    float o[8][4] = {};
++    const int tiles = min(n - start, CH);
++    for (int t0 = 0; t0 < tiles; t0 += TK) {
++        if (threadIdx.x < TK) {
++            const int ki = start + t0 + threadIdx.x;
++            key_ids[threadIdx.x] = ki < n ? (sparse ? IDS[static_cast<long long>(r) * IDW + ki] : ki) : -1;
++        }
++        __syncthreads();
++        load_dequant(0);
++        __syncthreads();
++
++        constexpr int JT = TK / 32;
++        float s[JT][4] = {};
++#pragma unroll 4
++        for (int ks = 0; ks < HD / 16; ks += 2) {
++            uint32_t a0[4], a1[4];
++            qmm_frag::ldmatrix4(a0, &qs[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &qs[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int jt = 0; jt < JT; ++jt) {
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &tiles_kv[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++                qmm_frag::mma(s[jt], a0, b[0], b[1]);
++                qmm_frag::mma(s[jt], a1, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++        load_dequant(1);
++
++        float tile_m[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const bool valid = key_ids[warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] >= 0;
++                s[jt][e] = valid ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
++                tile_m[e >> 1] = fmaxf(tile_m[e >> 1], s[jt][e]);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++            if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
++        }
++        __syncthreads();
++        float next_m[2], alpha[2], rows[2];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
++            const bool active = tm != -INFINITY;
++            next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            rows[h] = 0.0f;
++        }
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                rows[h] = __fadd_rn(rows[h], p);
++                ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 1));
++            rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 2));
++            if (t == 0) red_l[warp][g + 8 * h] = rows[h];
++        }
++        __syncthreads();
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
++            l[h] = __fmaf_rn(l[h], alpha[h], sum);
++            m[h] = next_m[h];
++        }
++#pragma unroll
++        for (int q = 0; q < 8; ++q)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++        for (int ks = 0; ks < TK / 16; ++ks) {
++            uint32_t a[4];
++            qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int q = 0; q < 8; q += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, &tiles_kv[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
++                qmm_frag::mma(o[q], a, b[0], b[1]);
++                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int i = g + 8 * h;
++        if (i >= G) continue;
++        const long long base = (static_cast<long long>(r) * NCH + c) * H + hk * G + i;
++#pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            float2 v = make_float2(o[q][2 * h], o[q][2 * h + 1]);
++            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = v;
++        }
++        if (warp == 0 && t == 0) {
++            PM[base] = m[h];
++            PL[base] = l[h];
++        }
++    }
++}
++
++template <int KV_MODE, bool PAGED = false>
++__device__ __forceinline__ void attn_chunks_q4_qkv(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int R, Pg kv_pg = Pg{}) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    typedef __nv_bfloat16 Row[HD + 8];
++    Row* qs = reinterpret_cast<Row*>(smem_raw);
++    Row* tiles_kv = qs + QR;
++    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + TK);
++    __shared__ float red_m[4][QR], red_l[4][QR];
++    __shared__ int key_ids[TK];
++    const int r0 = blockIdx.x * 4, by = blockIdx.y, c = blockIdx.z;
++    const int qg = G >> 2;
++    const int hk = (qg <= 1) ? by : (by / qg);
++    const int q_off = (qg <= 1) ? 0 : ((by % qg) * 4);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int pos0 = POS0[0];
++    const int r_last = min(r0 + 3, R - 1);
++    const int n_max = pos0 + r_last + 1;
++    if (c * CH >= n_max) return;
++    const int start = c * CH;
++    for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
++        const int i = e / (HD / 8), v = e % (HD / 8);
++        const int m = i >> 2, qh = i & 3;
++        const int r = r0 + m;
++        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(min(r, R - 1)) * H + hk * G + q_off + qh) * HD + 8 * v, r < R);
++    }
++    qmm_frag::commit();
++    qmm_frag::wait<0>();
++
++    auto load_dequant = [&](int pass) {
++        const unsigned char* src = pass == 0 ? KC : VC;
++        for (int e = threadIdx.x; e < TK * 16; e += blockDim.x) {
++            const int k = e >> 4;
++            const int b = e & 15;
++            const int key = key_ids[k];
++            __nv_bfloat16* dst = &tiles_kv[k][b * 16];
++            if (key < 0) {
++                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
++            } else if constexpr (KV_MODE == 1) {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * FP8_ROW_BYTES) + static_cast<long long>(hk) * FP8_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * FP8_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const float sc = __ldg(reinterpret_cast<const float*>(row + HD));
++                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(row + b * 16));
++                const uint4 out0 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.x & 0xffu) * sc, qkv_e4m3_to_f32((qv.x >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.x >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.x >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.y & 0xffu) * sc, qkv_e4m3_to_f32((qv.y >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.y >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.y >> 24) * sc));
++                const uint4 out1 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.z & 0xffu) * sc, qkv_e4m3_to_f32((qv.z >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.z >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.z >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.w & 0xffu) * sc, qkv_e4m3_to_f32((qv.w >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.w >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.w >> 24) * sc));
++                *reinterpret_cast<uint4*>(dst) = out0;
++                *reinterpret_cast<uint4*>(dst + 8) = out1;
++            } else {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * NVFP4_ROW_BYTES) + static_cast<long long>(hk) * NVFP4_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * NVFP4_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const uint2 pk = __ldg(reinterpret_cast<const uint2*>(row + b * 8));
++                const float sc = qkv_e4m3_to_f32(__ldg(row + 128 + b)) * __ldg(reinterpret_cast<const float*>(row + 144));
++                const __nv_bfloat162 bsc = __bfloat162bfloat162(__float2bfloat16_rn(sc));
++                __nv_bfloat162 d2[8];
++                d2[0] = __hmul2(qkv_e2m1x2_to_bf162(pk.x), bsc);
++                d2[1] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 8), bsc);
++                d2[2] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 16), bsc);
++                d2[3] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 24), bsc);
++                d2[4] = __hmul2(qkv_e2m1x2_to_bf162(pk.y), bsc);
++                d2[5] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 8), bsc);
++                d2[6] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 16), bsc);
++                d2[7] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 24), bsc);
++                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d2);
++                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d2 + 4);
++            }
++        }
++    };
++
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++    float o[8][4] = {};
++    const int tiles = min(n_max - start, CH);
++    for (int t0 = 0; t0 < tiles; t0 += TK) {
++        if (threadIdx.x < TK) {
++            const int ki = start + t0 + threadIdx.x;
++            key_ids[threadIdx.x] = ki < n_max ? ki : -1;
++        }
++        __syncthreads();
++        load_dequant(0);
++        __syncthreads();
++
++        constexpr int JT = TK / 32;
++        float s[JT][4] = {};
++#pragma unroll 4
++        for (int ks = 0; ks < HD / 16; ks += 2) {
++            uint32_t a0[4], a1[4];
++            qmm_frag::ldmatrix4(a0, &qs[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &qs[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int jt = 0; jt < JT; ++jt) {
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &tiles_kv[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++                qmm_frag::mma(s[jt], a0, b[0], b[1]);
++                qmm_frag::mma(s[jt], a1, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++        load_dequant(1);
++
++        float tile_m[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const int row_idx = g + 8 * h;
++                const int qr = r0 + (row_idx >> 2);
++                const int ki = key_ids[warp * 8 * JT + jt * 8 + 2 * t + (e & 1)];
++                const bool valid = (qr < R) && (ki >= 0) && (ki <= pos0 + qr);
++                s[jt][e] = valid ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
++                tile_m[h] = fmaxf(tile_m[h], s[jt][e]);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++            if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
++        }
++        __syncthreads();
++        float next_m[2], alpha[2], rows_l[2];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
++            const bool active = tm != -INFINITY;
++            next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            rows_l[h] = 0.0f;
++        }
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                rows_l[h] = __fadd_rn(rows_l[h], p);
++                ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 1));
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 2));
++            if (t == 0) red_l[warp][g + 8 * h] = rows_l[h];
++        }
++        __syncthreads();
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
++            l[h] = __fmaf_rn(l[h], alpha[h], sum);
++            m[h] = next_m[h];
++        }
++#pragma unroll
++        for (int q = 0; q < 8; ++q)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++        for (int ks = 0; ks < TK / 16; ++ks) {
++            uint32_t a[4];
++            qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int q = 0; q < 8; q += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, &tiles_kv[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
++                qmm_frag::mma(o[q], a, b[0], b[1]);
++                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int row_idx = g + 8 * h;
++        const int qr = r0 + (row_idx >> 2);
++        const int qh = row_idx & 3;
++        if (qr >= R || c * CH >= pos0 + qr + 1) continue;
++        const long long base = (static_cast<long long>(qr) * NCH + c) * H + hk * G + q_off + qh;
++#pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            float2 v = make_float2(o[q][2 * h], o[q][2 * h + 1]);
++            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = v;
++        }
++        if (warp == 0 && t == 0) {
++            PM[base] = m[h];
++            PL[base] = l[h];
++        }
++    }
++}
++
++}  // namespace fn_attn
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<1>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_nvfp4(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<2>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one_fp8(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_qkv<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one_nvfp4(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_qkv<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_fp8(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_qkv<1>(Q, KC, VC, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE, R);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_nvfp4(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_qkv<2>(Q, KC, VC, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE, R);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8_paged(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    Pg kv_pg, Pg idx_pg) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<1, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_nvfp4_paged(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    Pg kv_pg, Pg idx_pg) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<2, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8_media(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    const int* rope3, int n_rope3, int delta) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<1, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, Pg{}, rope3, n_rope3, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_nvfp4_media(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    const int* rope3, int n_rope3, int delta) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<2, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, Pg{}, rope3, n_rope3, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8_paged_media(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    const int* rope3, int n_rope3, int delta, Pg kv_pg, Pg idx_pg) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<1, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg, rope3, n_rope3, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_nvfp4_paged_media(
++    const __nv_bfloat16* P, const int* POS0, const float* QW, const float* KW,
++    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
++    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
++    const int* rope3, int n_rope3, int delta, Pg kv_pg, Pg idx_pg) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_qkv_body<2, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg, rope3, n_rope3, delta);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one_fp8_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_qkv<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_one_nvfp4_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_qkv<2, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_fp8_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_qkv<1, true>(Q, KC, VC, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE, R, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_nvfp4_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_qkv<2, true>(Q, KC, VC, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE, R, kv_pg);
++}
++
++struct QsaBatchPagedMeta {
++    unsigned long long kc;
++    unsigned long long vc;
++    unsigned long long ikc;
++    unsigned long long kv_pt[16];
++    unsigned long long idx_pt[16];
++    long long kv_ps;
++    long long idx_ps;
++    int kv_ptok;
++    int idx_ptok;
++    int row_off[16];
++    int seg_rows[16];
++    int write_ikc[16];
++    int rope_delta[16];
++    int count;
++    int _pad;
++};
++
++struct QsaBatchMeta {
++    unsigned long long kc[16];
++    unsigned long long vc[16];
++    unsigned long long ikc[16];
++    int row_off[16];
++    int seg_rows[16];
++    int write_ikc[16];
++    int rope_delta[16];
++    int count;
++    int _pad;
++};
++
++namespace fn_attn {
++
++template <int KV_MODE, bool PAGED = false, typename Meta = QsaBatchMeta>
++__device__ __forceinline__ void fn_attn_prep_batch_qkv_body(
++    const __nv_bfloat16* P, const int* POS0, Meta meta,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, __nv_bfloat16* IQ,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    __shared__ float scratch[32];
++    const int r = blockIdx.x, head = blockIdx.y, si = blockIdx.z, d = threadIdx.x;
++    if (si >= meta.count || r >= meta.seg_rows[si]) return;
++    if (head >= NQ + NKV && !meta.write_ikc[si]) return;
++    const int gr = meta.row_off[si] + r;
++    const int pos = POS0[si] + r;
++    const long long row = static_cast<long long>(gr) * PW;
++    if (head >= NQ + NKV + NI) {
++        __nv_bfloat16* IKC = nullptr;
++        long long at = 0;
++        if constexpr (PAGED) {
++            IKC = reinterpret_cast<__nv_bfloat16*>(meta.ikc);
++            const Pg idx_pg{reinterpret_cast<const int*>(meta.idx_pt[si]), meta.idx_ps, meta.idx_ptok};
++            at = page_row(idx_pg, pos, idx_pg.ptok, IHD);
++        } else {
++            IKC = reinterpret_cast<__nv_bfloat16*>(meta.ikc[si]);
++            at = static_cast<long long>(pos) * IHD;
++        }
++        if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
++        return;
++    }
++    const bool index = head >= NQ + NKV;
++    const int width = index ? IHD : HD;
++    const bool live = d < width;
++    const long long src = row + (head < NQ ? head * 2 * HD : (head < NQ + NKV ? NQ * 2 * HD + (head - NQ) * HD : NQ * 2 * HD + 2 * NKV * HD + (head - NQ - NKV) * IHD));
++    const float* w = head < NQ ? QW : (head < NQ + NKV ? KW : IW);
++    const float x = live ? bf(P[src + d]) : 0.0f;
++    const float rinv = inv_rms(block_sum_serial(__fmul_rn(x, x), scratch), width, eps);
++    if (!live) return;
++    const int p = partner(d, HALF);
++    const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
++    const float xpn = rbf(__fmul_rn(__fmul_rn(bf(P[src + p]), rinv), w[p]));
++    const __nv_bfloat16 out = __float2bfloat16_rn(rope(xn, xpn, d, HALF, pos + meta.rope_delta[si], INV));
++    if (head < NQ) {
++        Q[(static_cast<long long>(gr) * NQ + head) * HD + d] = out;
++    } else if (!index) {
++        constexpr int RB = (KV_MODE == 1) ? FP8_ROW_BYTES : NVFP4_ROW_BYTES;
++        unsigned char* KC = nullptr;
++        unsigned char* VC = nullptr;
++        long long kv_off = 0;
++        if constexpr (PAGED) {
++            KC = reinterpret_cast<unsigned char*>(meta.kc);
++            VC = reinterpret_cast<unsigned char*>(meta.vc);
++            const Pg kv_pg{reinterpret_cast<const int*>(meta.kv_pt[si]), meta.kv_ps, meta.kv_ptok};
++            kv_off = page_row(kv_pg, pos, kv_pg.ptok, NKV * RB) + static_cast<long long>(head - NQ) * RB;
++        } else {
++            KC = reinterpret_cast<unsigned char*>(meta.kc[si]);
++            VC = reinterpret_cast<unsigned char*>(meta.vc[si]);
++            kv_off = (static_cast<long long>(pos) * NKV + head - NQ) * RB;
++        }
++        const float kf = __bfloat162float(out);
++        const float vf = __bfloat162float(P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d]);
++        unsigned char* kr = KC + kv_off;
++        unsigned char* vr = VC + kv_off;
++        if constexpr (KV_MODE == 1) {
++            tf_kv_fp8::quant_row<HD>(kf, d, kr, reinterpret_cast<float*>(kr + HD), scratch);
++            tf_kv_fp8::quant_row<HD>(vf, d, vr, reinterpret_cast<float*>(vr + HD), scratch);
++        } else {
++            qkv_store_nvfp4_row(kf, d, kr, scratch);
++            qkv_store_nvfp4_row(vf, d, vr, scratch);
++        }
++    } else {
++        IQ[(static_cast<long long>(gr) * NI + head - NQ - NKV) * IHD + d] = out;
++    }
++}
++
++template <int KV_MODE, bool PAGED = false, typename Meta = QsaBatchMeta>
++__device__ __forceinline__ void attn_chunks_batch_qkv(
++    const __nv_bfloat16* Q, Meta meta,
++    const int* POS0, float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    typedef __nv_bfloat16 Row[HD + 8];
++    Row* qs = reinterpret_cast<Row*>(smem_raw);
++    Row* tiles_kv = qs + QR;
++    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + TK);
++    __shared__ float red_m[4][QR], red_l[4][QR];
++    __shared__ int key_ids[TK];
++    const int r = blockIdx.x, si = blockIdx.y, c = blockIdx.z;
++    if (si >= meta.count || r >= meta.seg_rows[si]) return;
++    const int hk = 0;
++    const int gr = meta.row_off[si] + r;
++    const unsigned char* KC = nullptr;
++    const unsigned char* VC = nullptr;
++    Pg kv_pg{};
++    if constexpr (PAGED) {
++        KC = reinterpret_cast<const unsigned char*>(meta.kc);
++        VC = reinterpret_cast<const unsigned char*>(meta.vc);
++        kv_pg = Pg{reinterpret_cast<const int*>(meta.kv_pt[si]), meta.kv_ps, meta.kv_ptok};
++    } else {
++        KC = reinterpret_cast<const unsigned char*>(meta.kc[si]);
++        VC = reinterpret_cast<const unsigned char*>(meta.vc[si]);
++    }
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int n = POS0[si] + r + 1;
++    if (c * CH >= n) return;
++    const int start = c * CH;
++    for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
++        const int i = e / (HD / 8), v = e % (HD / 8);
++        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(gr) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
++    }
++    qmm_frag::commit();
++    qmm_frag::wait<0>();
++
++    auto load_dequant = [&](int pass) {
++        const unsigned char* src = pass == 0 ? KC : VC;
++        for (int e = threadIdx.x; e < TK * 16; e += blockDim.x) {
++            const int k = e >> 4;
++            const int b = e & 15;
++            const int key = key_ids[k];
++            __nv_bfloat16* dst = &tiles_kv[k][b * 16];
++            if (key < 0) {
++                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
++            } else if constexpr (KV_MODE == 1) {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * FP8_ROW_BYTES) + static_cast<long long>(hk) * FP8_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * FP8_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const float sc = __ldg(reinterpret_cast<const float*>(row + HD));
++                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(row + b * 16));
++                const uint4 out0 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.x & 0xffu) * sc, qkv_e4m3_to_f32((qv.x >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.x >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.x >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.y & 0xffu) * sc, qkv_e4m3_to_f32((qv.y >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.y >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.y >> 24) * sc));
++                const uint4 out1 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.z & 0xffu) * sc, qkv_e4m3_to_f32((qv.z >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.z >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.z >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.w & 0xffu) * sc, qkv_e4m3_to_f32((qv.w >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.w >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.w >> 24) * sc));
++                *reinterpret_cast<uint4*>(dst) = out0;
++                *reinterpret_cast<uint4*>(dst + 8) = out1;
++            } else {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * NVFP4_ROW_BYTES) + static_cast<long long>(hk) * NVFP4_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * NVFP4_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const uint2 pk = __ldg(reinterpret_cast<const uint2*>(row + b * 8));
++                const float sc = qkv_e4m3_to_f32(__ldg(row + 128 + b)) * __ldg(reinterpret_cast<const float*>(row + 144));
++                const __nv_bfloat162 bsc = __bfloat162bfloat162(__float2bfloat16_rn(sc));
++                __nv_bfloat162 d2[8];
++                d2[0] = __hmul2(qkv_e2m1x2_to_bf162(pk.x), bsc);
++                d2[1] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 8), bsc);
++                d2[2] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 16), bsc);
++                d2[3] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 24), bsc);
++                d2[4] = __hmul2(qkv_e2m1x2_to_bf162(pk.y), bsc);
++                d2[5] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 8), bsc);
++                d2[6] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 16), bsc);
++                d2[7] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 24), bsc);
++                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d2);
++                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d2 + 4);
++            }
++        }
++    };
++
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++    float o[8][4] = {};
++    const int tiles = min(n - start, CH);
++    for (int t0 = 0; t0 < tiles; t0 += TK) {
++        if (threadIdx.x < TK) {
++            const int ki = start + t0 + threadIdx.x;
++            key_ids[threadIdx.x] = ki < n ? ki : -1;
++        }
++        __syncthreads();
++        load_dequant(0);
++        __syncthreads();
++
++        constexpr int JT = TK / 32;
++        float s[JT][4] = {};
++#pragma unroll 4
++        for (int ks = 0; ks < HD / 16; ks += 2) {
++            uint32_t a0[4], a1[4];
++            qmm_frag::ldmatrix4(a0, &qs[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &qs[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int jt = 0; jt < JT; ++jt) {
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &tiles_kv[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++                qmm_frag::mma(s[jt], a0, b[0], b[1]);
++                qmm_frag::mma(s[jt], a1, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++        load_dequant(1);
++
++        float tile_m[2] = {-INFINITY, -INFINITY};
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const bool valid = key_ids[warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] >= 0;
++                s[jt][e] = valid ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
++                tile_m[e >> 1] = fmaxf(tile_m[e >> 1], s[jt][e]);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++            if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
++        }
++        __syncthreads();
++        float next_m[2], alpha[2], rows[2];
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
++            const bool active = tm != -INFINITY;
++            next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            rows[h] = 0.0f;
++        }
++#pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                rows[h] = __fadd_rn(rows[h], p);
++                ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
++            }
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 1));
++            rows[h] = __fadd_rn(rows[h], __shfl_xor_sync(0xffffffffu, rows[h], 2));
++            if (t == 0) red_l[warp][g + 8 * h] = rows[h];
++        }
++        __syncthreads();
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
++            l[h] = __fmaf_rn(l[h], alpha[h], sum);
++            m[h] = next_m[h];
++        }
++#pragma unroll
++        for (int q = 0; q < 8; ++q)
++#pragma unroll
++            for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++        for (int ks = 0; ks < TK / 16; ++ks) {
++            uint32_t a[4];
++            qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
++#pragma unroll
++            for (int q = 0; q < 8; q += 2) {
++                uint32_t b[4];
++                ldmatrix4t(b, &tiles_kv[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
++                qmm_frag::mma(o[q], a, b[0], b[1]);
++                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int i = g + 8 * h;
++        if (i >= G) continue;
++        const long long base = (static_cast<long long>(gr) * NCH + c) * H + hk * G + i;
++#pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            float2 v = make_float2(o[q][2 * h], o[q][2 * h + 1]);
++            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = v;
++        }
++        if (warp == 0 && t == 0) {
++            PM[base] = m[h];
++            PL[base] = l[h];
++        }
++    }
++}
++
++}  // namespace fn_attn
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_batch_fp8(
++    const __nv_bfloat16* P, const int* POS0, QsaBatchMeta meta,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, __nv_bfloat16* IQ,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_batch_qkv_body<1>(P, POS0, meta, QW, KW, IW, INV, Q, IQ, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_batch_nvfp4(
++    const __nv_bfloat16* P, const int* POS0, QsaBatchMeta meta,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, __nv_bfloat16* IQ,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_batch_qkv_body<2>(P, POS0, meta, QW, KW, IW, INV, Q, IQ, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_batch_fp8(
++    const __nv_bfloat16* Q, QsaBatchMeta meta, const int* POS0,
++    float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_batch_qkv<1>(Q, meta, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_batch_nvfp4(
++    const __nv_bfloat16* Q, QsaBatchMeta meta, const int* POS0,
++    float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_batch_qkv<2>(Q, meta, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
++}
++
++namespace fn_attn {
++template <typename Meta>
++__device__ __forceinline__ void fn_attn_merge_batch_body(
++    const float* PO, const float* PM, const float* PL, const int* POS0,
++    Meta meta, __nv_bfloat16* OUT, int H, int CH, int NCH) {
++    const int r = blockIdx.x, head = blockIdx.y, si = blockIdx.z, d = threadIdx.x;
++    if (si >= meta.count || r >= meta.seg_rows[si]) return;
++    const int gr = meta.row_off[si] + r;
++    const int n = POS0[si] + r + 1;
++    const int chunks = (n + CH - 1) / CH;
++    float m = -INFINITY, l = 0.0f, o = 0.0f;
++    for (int c = 0; c < chunks; ++c) {
++        const long long base = (static_cast<long long>(gr) * NCH + c) * H + head;
++        const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
++        const bool active = cl > 0.0f;
++        const float next = active ? fmaxf(m, cm) : m;
++        const float a = active ? (m == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m, next))) : 1.0f;
++        const float b = active ? tf_exp(__fsub_rn(cm, next)) : 0.0f;
++        o = __fmaf_rn(co, b, __fmul_rn(o, a));
++        l = __fmaf_rn(cl, b, __fmul_rn(l, a));
++        m = next;
++    }
++    OUT[(static_cast<long long>(gr) * H + head) * HD + d] = __float2bfloat16_rn(__fdiv_rn(o, l));
++}
++}  // namespace fn_attn
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_merge_batch(
++    const float* PO, const float* PM, const float* PL, const int* POS0,
++    QsaBatchMeta meta, __nv_bfloat16* OUT, int H, int CH, int NCH) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_merge_batch_body(PO, PM, PL, POS0, meta, OUT, H, CH, NCH);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_batch_fp8_paged(
++    const __nv_bfloat16* P, const int* POS0, QsaBatchPagedMeta meta,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, __nv_bfloat16* IQ,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_batch_qkv_body<1, true, QsaBatchPagedMeta>(P, POS0, meta, QW, KW, IW, INV, Q, IQ, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_batch_nvfp4_paged(
++    const __nv_bfloat16* P, const int* POS0, QsaBatchPagedMeta meta,
++    const float* QW, const float* KW, const float* IW, const float* INV,
++    __nv_bfloat16* Q, __nv_bfloat16* IQ,
++    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_prep_batch_qkv_body<2, true, QsaBatchPagedMeta>(P, POS0, meta, QW, KW, IW, INV, Q, IQ, eps, PW, NQ, NKV, NI, IHD, HALF);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_batch_fp8_paged(
++    const __nv_bfloat16* Q, QsaBatchPagedMeta meta, const int* POS0,
++    float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_batch_qkv<1, true, QsaBatchPagedMeta>(Q, meta, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_batch_nvfp4_paged(
++    const __nv_bfloat16* Q, QsaBatchPagedMeta meta, const int* POS0,
++    float* PO, float* PM, float* PL,
++    int H, int HK, int G, int CH, int NCH, float SCALE) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_batch_qkv<2, true, QsaBatchPagedMeta>(Q, meta, POS0, PO, PM, PL, H, HK, G, CH, NCH, SCALE);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_merge_batch_paged(
++    const float* PO, const float* PM, const float* PL, const int* POS0,
++    QsaBatchPagedMeta meta, __nv_bfloat16* OUT, int H, int CH, int NCH) {
++    flashnext_pdl::enter();
++    fn_attn::fn_attn_merge_batch_body(PO, PM, PL, POS0, meta, OUT, H, CH, NCH);
++}
++
++
++// ======================== TF v8.4d: QSA TC Indexer Scores & 4-Row Sparse Q4 Kernels ========================
++namespace fn_attn {
++
++__device__ __forceinline__ int q4s_lower_bound(const int* __restrict__ arr, int n, int target) {
++    int lo = 0, hi = n;
++    while (lo < hi) {
++        const int mid = (lo + hi) >> 1;
++        if (__ldg(arr + mid) < target) lo = mid + 1;
++        else hi = mid;
++    }
++    return lo;
++}
++
++template <int KV_MODE, bool PAGED = false>
++__device__ __forceinline__ void attn_chunks_q4_sparse_chunked_qkv(
++    const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC, const unsigned char* __restrict__ VC,
++    const int* __restrict__ POS0, float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
++    const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg = Pg{}) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    typedef __nv_bfloat16 Row[HD + 8];
++    Row* qs = reinterpret_cast<Row*>(smem_raw);
++    Row* tiles_kv = qs + QR;
++    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + TK);
++    __shared__ float red_m[4][QR], red_l[4][QR];
++    __shared__ int key_ids[TK];
++    __shared__ unsigned char key_mask[TK];
++    __shared__ int s_beg[4], s_end[4], s_spr[4], s_pos[4], s_ptr[4];
++    __shared__ int s_buf[4][64];
++    __shared__ int s_bbase[4], tile_cnt;
++
++    const int r0 = blockIdx.x * 4, by = blockIdx.y, ch = blockIdx.z;
++    const int qg = G >> 2;
++    const int hk = (qg <= 1) ? by : (by / qg);
++    const int q_off = (qg <= 1) ? 0 : ((by % qg) * 4);
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int pos0 = POS0[0];
++    const int max_r = min(r0 + 3, R - 1);
++    const int n_max = pos0 + max_r + 1;
++    const int key_ch = ((n_max + NCH - 1) / NCH + 3) & ~3;
++    const int k_lo = ch * key_ch;
++    const int k_hi = min(k_lo + key_ch, n_max);
++
++    if (threadIdx.x < 4) {
++        const int rm = threadIdx.x, r = r0 + rm;
++        if (r < R) {
++            const int sp = __ldg(SPR + r);
++            s_spr[rm] = sp;
++            s_pos[rm] = k_lo;
++            if (sp) {
++                const int nkr = __ldg(NKR + r);
++                const int* row_ids = IDS + static_cast<long long>(r) * IDW;
++                s_beg[rm] = q4s_lower_bound(row_ids, nkr, k_lo);
++                s_end[rm] = q4s_lower_bound(row_ids, nkr, k_hi);
++            } else {
++                const int n_dense = pos0 + r + 1;
++                s_beg[rm] = min(k_lo, n_dense);
++                s_end[rm] = min(k_hi, n_dense);
++            }
++            s_ptr[rm] = s_beg[rm];
++            s_bbase[rm] = -1000;
++        } else {
++            s_spr[rm] = 0; s_beg[rm] = 0; s_end[rm] = 0; s_ptr[rm] = 0; s_bbase[rm] = -1000;
++        }
++    }
++    for (int e = threadIdx.x; e < QR * HD / 8; e += blockDim.x) {
++        const int i = e / (HD / 8), v = e % (HD / 8);
++        const int rm = i >> 2, qh = i & 3;
++        const int r = r0 + rm;
++        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(min(r, R - 1)) * H + hk * G + q_off + qh) * HD + 8 * v, r < R);
++    }
++    qmm_frag::commit();
++    qmm_frag::wait<0>();
++    __syncthreads();
++
++    if (s_beg[0] >= s_end[0] && s_beg[1] >= s_end[1] && s_beg[2] >= s_end[2] && s_beg[3] >= s_end[3]) {
++        if (warp == 0 && t == 0) {
++            #pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int row_idx = g + 8 * h;
++                const int qr = r0 + (row_idx >> 2), qh = row_idx & 3;
++                if (qr < R) {
++                    const long long base = (static_cast<long long>(qr) * NCH_BUF + ch) * H + hk * G + q_off + qh;
++                    PM[base] = -INFINITY;
++                    PL[base] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++
++    auto load_dequant = [&](int pass) {
++        const unsigned char* src = pass == 0 ? KC : VC;
++        for (int e = threadIdx.x; e < TK * 16; e += blockDim.x) {
++            const int k = e >> 4, b = e & 15, key = key_ids[k];
++            __nv_bfloat16* dst = &tiles_kv[k][b * 16];
++            if (key < 0) {
++                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
++            } else if constexpr (KV_MODE == 1) {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * FP8_ROW_BYTES) + static_cast<long long>(hk) * FP8_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * FP8_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const float sc = __ldg(reinterpret_cast<const float*>(row + HD));
++                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(row + b * 16));
++                const uint4 out0 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.x & 0xffu) * sc, qkv_e4m3_to_f32((qv.x >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.x >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.x >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.y & 0xffu) * sc, qkv_e4m3_to_f32((qv.y >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.y >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.y >> 24) * sc));
++                const uint4 out1 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.z & 0xffu) * sc, qkv_e4m3_to_f32((qv.z >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.z >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.z >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.w & 0xffu) * sc, qkv_e4m3_to_f32((qv.w >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.w >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.w >> 24) * sc));
++                *reinterpret_cast<uint4*>(dst) = out0;
++                *reinterpret_cast<uint4*>(dst + 8) = out1;
++            } else {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * NVFP4_ROW_BYTES) + static_cast<long long>(hk) * NVFP4_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * NVFP4_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const uint2 pk = __ldg(reinterpret_cast<const uint2*>(row + b * 8));
++                const float sc = qkv_e4m3_to_f32(__ldg(row + 128 + b)) * __ldg(reinterpret_cast<const float*>(row + 144));
++                const __nv_bfloat162 bsc = __bfloat162bfloat162(__float2bfloat16_rn(sc));
++                __nv_bfloat162 d2[8];
++                d2[0] = __hmul2(qkv_e2m1x2_to_bf162(pk.x), bsc);
++                d2[1] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 8), bsc);
++                d2[2] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 16), bsc);
++                d2[3] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 24), bsc);
++                d2[4] = __hmul2(qkv_e2m1x2_to_bf162(pk.y), bsc);
++                d2[5] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 8), bsc);
++                d2[6] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 16), bsc);
++                d2[7] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 24), bsc);
++                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d2);
++                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d2 + 4);
++            }
++        }
++    };
++
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++    float o[8][4] = {};
++
++    while (true) {
++        {
++            const int rm = threadIdx.x >> 5;
++            const int col = threadIdx.x & 31;
++            const int p = s_ptr[rm], e = s_end[rm];
++            if (s_spr[rm] && p < e && (p + 32 > s_bbase[rm] + 64)) {
++                const int nbase = p;
++                const int i0 = nbase + col, i1 = i0 + 32;
++                const int* rids = IDS + static_cast<long long>(r0 + rm) * IDW;
++                s_buf[rm][col]      = (i0 < e) ? __ldg(rids + i0) : 0x7fffffff;
++                s_buf[rm][col + 32] = (i1 < e) ? __ldg(rids + i1) : 0x7fffffff;
++                if (col == 0) s_bbase[rm] = nbase;
++            }
++        }
++        __syncthreads();
++
++        if (threadIdx.x == 0) {
++            int p0 = s_ptr[0], p1 = s_ptr[1], p2 = s_ptr[2], p3 = s_ptr[3];
++            const int e0 = s_end[0], e1 = s_end[1], e2 = s_end[2], e3 = s_end[3];
++            const int sp0 = s_spr[0], sp1 = s_spr[1], sp2 = s_spr[2], sp3 = s_spr[3];
++            const int bb0 = s_bbase[0], bb1 = s_bbase[1], bb2 = s_bbase[2], bb3 = s_bbase[3];
++            int k0 = (p0 < e0) ? (sp0 ? s_buf[0][p0 - bb0] : p0) : 0x7fffffff;
++            int k1 = (p1 < e1) ? (sp1 ? s_buf[1][p1 - bb1] : p1) : 0x7fffffff;
++            int k2 = (p2 < e2) ? (sp2 ? s_buf[2][p2 - bb2] : p2) : 0x7fffffff;
++            int k3 = (p3 < e3) ? (sp3 ? s_buf[3][p3 - bb3] : p3) : 0x7fffffff;
++            int k = 0, filled = 0;
++            while (k < TK) {
++                int mn = min(min(k0, k1), min(k2, k3));
++                if (mn == 0x7fffffff) {
++                    for (; k < TK; ++k) { key_ids[k] = -1; key_mask[k] = 0; }
++                    break;
++                }
++                const bool b4 = ((mn & 3) == 0) && (k + 4 <= TK);
++                if (b4) {
++                    const bool ok0 = (k0 != mn) || (sp0 ? (p0 + 3 < e0 && s_buf[0][p0 + 3 - bb0] == mn + 3) : (p0 + 3 < e0));
++                    const bool ok1 = (k1 != mn) || (sp1 ? (p1 + 3 < e1 && s_buf[1][p1 + 3 - bb1] == mn + 3) : (p1 + 3 < e1));
++                    const bool ok2 = (k2 != mn) || (sp2 ? (p2 + 3 < e2 && s_buf[2][p2 + 3 - bb2] == mn + 3) : (p2 + 3 < e2));
++                    const bool ok3 = (k3 != mn) || (sp3 ? (p3 + 3 < e3 && s_buf[3][p3 + 3 - bb3] == mn + 3) : (p3 + 3 < e3));
++                    if (ok0 && ok1 && ok2 && ok3) {
++                        unsigned char mask = 0;
++                        if (k0 == mn) { mask |= 1u; p0 += 4; k0 = (p0 < e0) ? (sp0 ? s_buf[0][p0 - bb0] : p0) : 0x7fffffff; }
++                        if (k1 == mn) { mask |= 2u; p1 += 4; k1 = (p1 < e1) ? (sp1 ? s_buf[1][p1 - bb1] : p1) : 0x7fffffff; }
++                        if (k2 == mn) { mask |= 4u; p2 += 4; k2 = (p2 < e2) ? (sp2 ? s_buf[2][p2 - bb2] : p2) : 0x7fffffff; }
++                        if (k3 == mn) { mask |= 8u; p3 += 4; k3 = (p3 < e3) ? (sp3 ? s_buf[3][p3 - bb3] : p3) : 0x7fffffff; }
++                        key_ids[k] = mn;     key_mask[k] = mask;
++                        key_ids[k+1] = mn+1; key_mask[k+1] = mask;
++                        key_ids[k+2] = mn+2; key_mask[k+2] = mask;
++                        key_ids[k+3] = mn+3; key_mask[k+3] = mask;
++                        k += 4; filled += 4;
++                        continue;
++                    }
++                }
++                unsigned char mask = 0;
++                if (k0 == mn) { mask |= 1u; p0++; k0 = (p0 < e0) ? (sp0 ? s_buf[0][p0 - bb0] : p0) : 0x7fffffff; }
++                if (k1 == mn) { mask |= 2u; p1++; k1 = (p1 < e1) ? (sp1 ? s_buf[1][p1 - bb1] : p1) : 0x7fffffff; }
++                if (k2 == mn) { mask |= 4u; p2++; k2 = (p2 < e2) ? (sp2 ? s_buf[2][p2 - bb2] : p2) : 0x7fffffff; }
++                if (k3 == mn) { mask |= 8u; p3++; k3 = (p3 < e3) ? (sp3 ? s_buf[3][p3 - bb3] : p3) : 0x7fffffff; }
++                key_ids[k] = mn; key_mask[k] = mask;
++                k++; filled++;
++            }
++            s_ptr[0] = p0; s_ptr[1] = p1; s_ptr[2] = p2; s_ptr[3] = p3;
++            tile_cnt = filled;
++        }
++        __syncthreads();
++        if (tile_cnt == 0) break;
++
++        load_dequant(0);
++        __syncthreads();
++
++        constexpr int JT = TK / 32;
++        float s[JT][4] = {};
++        #pragma unroll 4
++        for (int ks = 0; ks < HD / 16; ks += 2) {
++            uint32_t a0[4], a1[4];
++            qmm_frag::ldmatrix4(a0, &qs[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &qs[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++            #pragma unroll
++            for (int jt = 0; jt < JT; ++jt) {
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &tiles_kv[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++                qmm_frag::mma(s[jt], a0, b[0], b[1]);
++                qmm_frag::mma(s[jt], a1, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++        load_dequant(1);
++
++        float tile_m[2] = {-INFINITY, -INFINITY};
++        #pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1, row_idx = g + 8 * h, rm = row_idx >> 2;
++                const int k_slot = warp * 8 * JT + jt * 8 + 2 * t + (e & 1);
++                s[jt][e] = (key_mask[k_slot] & (1u << rm)) ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
++                tile_m[h] = fmaxf(tile_m[h], s[jt][e]);
++            }
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++            if (t == 0) red_m[warp][g + 8 * h] = tile_m[h];
++        }
++        __syncthreads();
++        float next_m[2], alpha[2], rows_l[2];
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
++            const bool active = tm != -INFINITY;
++            next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            rows_l[h] = 0.0f;
++        }
++        #pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                rows_l[h] = __fadd_rn(rows_l[h], p);
++                ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
++            }
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 1));
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 2));
++            if (t == 0) red_l[warp][g + 8 * h] = rows_l[h];
++        }
++        __syncthreads();
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][row], red_l[1][row]), red_l[2][row]), red_l[3][row]);
++            l[h] = __fmaf_rn(l[h], alpha[h], sum);
++            m[h] = next_m[h];
++        }
++        #pragma unroll
++        for (int q = 0; q < 8; ++q)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++        for (int ks = 0; ks < TK / 16; ++ks) {
++            uint32_t a[4]; qmm_frag::ldmatrix4(a, &ps[lane % 16][ks * 16 + (lane / 16) * 8]);
++            #pragma unroll
++            for (int q = 0; q < 8; q += 2) {
++                uint32_t b[4]; ldmatrix4t(b, &tiles_kv[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
++                qmm_frag::mma(o[q], a, b[0], b[1]);
++                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int row_idx = g + 8 * h;
++        const int qr = r0 + (row_idx >> 2), qh = row_idx & 3;
++        if (qr >= R) continue;
++        const long long base = (static_cast<long long>(qr) * NCH_BUF + ch) * H + hk * G + q_off + qh;
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = make_float2(o[q][2 * h], o[q][2 * h + 1]);
++        }
++        if (warp == 0 && t == 0) { PM[base] = m[h]; PL[base] = l[h]; }
++    }
++}
++
++}  // namespace fn_attn
++
++template <bool PAGED = false>
++__device__ __forceinline__ void fn_qsa_scores_tc_body(
++    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++    const int* __restrict__ POS0, float* __restrict__ SC,
++    int R, int NB, int HI, int RATIO, int TOP, Pg pg = Pg{}) {
++    constexpr int DI = 128;
++    const int r0 = blockIdx.x * 16, b0 = blockIdx.y * 64;
++    const int pos0 = POS0[0];
++    const int r_max = min(r0 + 15, R - 1);
++    const int max_complete = (pos0 + r_max + 1) / RATIO;
++    if (max_complete <= TOP || b0 >= max_complete) return;
++
++    __shared__ __align__(16) __nv_bfloat16 smem_Q[16][DI + 8];
++    __shared__ __align__(16) __nv_bfloat16 smem_P[64][DI + 8];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const int per = PAGED ? (pg.ptok / RATIO) : 1;
++
++    #pragma unroll
++    for (int step = 0; step < 4; ++step) {
++        const int idx = tid + step * 256;
++        const int br = idx >> 4;
++        const int dc = (idx & 15) << 3;
++        const int gb = b0 + br;
++        const long long p_off = PAGED
++            ? ((gb < max_complete) ? (page_row(pg, gb, per, DI) + dc) : 0)
++            : (static_cast<long long>(min(gb, max_complete - 1)) * DI + dc);
++        qmm_frag::cp16z(&smem_P[br][dc], POOLED + p_off, gb < max_complete);
++    }
++
++    float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int h = 0; h < HI; ++h) {
++        {
++            const int qr_off = tid >> 4;
++            const int dc = (tid & 15) << 3;
++            const int gr = r0 + qr_off;
++            qmm_frag::cp16z(&smem_Q[qr_off][dc], IQ + (static_cast<long long>(min(gr, R - 1)) * HI + h) * DI + dc, gr < R);
++        }
++        qmm_frag::commit();
++        qmm_frag::wait<0>();
++        __syncthreads();
++
++        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++        #pragma unroll
++        for (int ks = 0; ks < DI / 16; ks += 2) {
++            uint32_t a0[4], a1[4], b[4];
++            qmm_frag::ldmatrix4(a0, &smem_Q[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &smem_Q[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(b, &smem_P[warp * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++            qmm_frag::mma(acc, a0, b[0], b[1]);
++            qmm_frag::mma(acc, a1, b[2], b[3]);
++        }
++        #pragma unroll
++        for (int e = 0; e < 4; ++e) tot[e] = __fadd_rn(tot[e], fmaxf(acc[e], 0.0f));
++        __syncthreads();
++    }
++
++    const float scale = __fsqrt_rn(static_cast<float>(DI));
++    const int r_top = r0 + g, r_bot = r0 + g + 8;
++    const int c0 = b0 + warp * 8 + 2 * t, c1 = c0 + 1;
++    if (r_top < R) {
++        const int comp = (pos0 + r_top + 1) / RATIO;
++        if (comp > TOP) {
++            if (c0 < comp) SC[static_cast<long long>(r_top) * NB + c0] = __fdiv_rn(tot[0], scale);
++            if (c1 < comp) SC[static_cast<long long>(r_top) * NB + c1] = __fdiv_rn(tot[1], scale);
++        }
++    }
++    if (r_bot < R) {
++        const int comp = (pos0 + r_bot + 1) / RATIO;
++        if (comp > TOP) {
++            if (c0 < comp) SC[static_cast<long long>(r_bot) * NB + c0] = __fdiv_rn(tot[2], scale);
++            if (c1 < comp) SC[static_cast<long long>(r_bot) * NB + c1] = __fdiv_rn(tot[3], scale);
++        }
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc(
++    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++    const int* __restrict__ POS0, float* __restrict__ SC,
++    int R, int NB, int HI, int RATIO, int TOP) {
++    flashnext_pdl::enter();
++    fn_qsa_scores_tc_body<false>(IQ, POOLED, POS0, SC, R, NB, HI, RATIO, TOP);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc_paged(
++    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
++    const int* __restrict__ POS0, float* __restrict__ SC,
++    int R, int NB, int HI, int RATIO, int TOP, Pg pg) {
++    flashnext_pdl::enter();
++    fn_qsa_scores_tc_body<true>(IQ, POOLED, POS0, SC, R, NB, HI, RATIO, TOP, pg);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_sparse_fp8(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_sparse_chunked_qkv<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R);
++}
++
++namespace fn_attn {
++template <int KV_MODE, bool PAGED = false>
++__device__ __forceinline__ void attn_chunks_q8_sparse_chunked_qkv(
++    const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC, const unsigned char* __restrict__ VC,
++    const int* __restrict__ POS0, float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
++    const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg = Pg{}) {
++    extern __shared__ __align__(16) unsigned char smem_raw[];
++    typedef __nv_bfloat16 Row[HD + 8];
++    Row* qs = reinterpret_cast<Row*>(smem_raw);
++    Row* tiles_kv = qs + 32;
++    __nv_bfloat16 (*ps)[TK + 8] = reinterpret_cast<__nv_bfloat16 (*)[TK + 8]>(tiles_kv + TK);
++    __shared__ float red_m[2][4][QR], red_l[2][4][QR];
++    __shared__ int key_ids[TK];
++    __shared__ unsigned char key_mask[TK];
++    __shared__ int s_beg[8], s_end[8], s_spr[8], s_ptr[8], s_bbase[8];
++    __shared__ int s_buf[8][64];
++    __shared__ int tile_cnt;
++
++    const int r0 = blockIdx.x * 8, by = blockIdx.y, ch = blockIdx.z;
++    const int qg = G >> 2;
++    const int hk = (qg <= 1) ? by : (by / qg);
++    const int q_off = (qg <= 1) ? 0 : ((by % qg) * 4);
++    const int wg = threadIdx.x >> 7;
++    const int warp = (threadIdx.x >> 5) & 3;
++    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
++    const int pos0 = POS0[0];
++    const int max_r = min(r0 + 7, R - 1);
++    const int n_max = pos0 + max_r + 1;
++    const int key_ch = ((n_max + NCH - 1) / NCH + 3) & ~3;
++    const int k_lo = ch * key_ch;
++    const int k_hi = min(k_lo + key_ch, n_max);
++
++    if (threadIdx.x < 8) {
++        const int rm = threadIdx.x, r = r0 + rm;
++        if (r < R) {
++            const int sp = __ldg(SPR + r);
++            s_spr[rm] = sp;
++            if (sp) {
++                const int nkr = __ldg(NKR + r);
++                const int* row_ids = IDS + static_cast<long long>(r) * IDW;
++                s_beg[rm] = q4s_lower_bound(row_ids, nkr, k_lo);
++                s_end[rm] = q4s_lower_bound(row_ids, nkr, k_hi);
++            } else {
++                const int n_dense = pos0 + r + 1;
++                s_beg[rm] = min(k_lo, n_dense);
++                s_end[rm] = min(k_hi, n_dense);
++            }
++            s_ptr[rm] = s_beg[rm];
++            s_bbase[rm] = -1000;
++        } else {
++            s_spr[rm] = 0; s_beg[rm] = 0; s_end[rm] = 0; s_ptr[rm] = 0; s_bbase[rm] = -1000;
++        }
++    }
++    for (int e = threadIdx.x; e < 32 * HD / 8; e += blockDim.x) {
++        const int i = e / (HD / 8), v = e % (HD / 8);
++        const int rm = i >> 2, qh = i & 3;
++        const int r = r0 + rm;
++        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(min(r, R - 1)) * H + hk * G + q_off + qh) * HD + 8 * v, r < R);
++    }
++    qmm_frag::commit();
++    qmm_frag::wait<0>();
++    __syncthreads();
++
++    if (s_beg[0] >= s_end[0] && s_beg[1] >= s_end[1] && s_beg[2] >= s_end[2] && s_beg[3] >= s_end[3] &&
++        s_beg[4] >= s_end[4] && s_beg[5] >= s_end[5] && s_beg[6] >= s_end[6] && s_beg[7] >= s_end[7]) {
++        if (warp == 0 && t == 0) {
++            #pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int row_idx = g + 8 * h;
++                const int qr = r0 + wg * 4 + (row_idx >> 2), qh = row_idx & 3;
++                if (qr < R) {
++                    const long long base = (static_cast<long long>(qr) * NCH_BUF + ch) * H + hk * G + q_off + qh;
++                    PM[base] = -INFINITY;
++                    PL[base] = 0.0f;
++                }
++            }
++        }
++        return;
++    }
++
++    auto load_dequant = [&](int pass) {
++        const unsigned char* src = pass == 0 ? KC : VC;
++        for (int e = threadIdx.x; e < TK * 16; e += blockDim.x) {
++            const int k = e >> 4, b = e & 15, key = key_ids[k];
++            __nv_bfloat16* dst = &tiles_kv[k][b * 16];
++            if (key < 0) {
++                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
++                *reinterpret_cast<uint4*>(dst + 8) = make_uint4(0, 0, 0, 0);
++            } else if constexpr (KV_MODE == 1) {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * FP8_ROW_BYTES) + static_cast<long long>(hk) * FP8_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * FP8_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const float sc = __ldg(reinterpret_cast<const float*>(row + HD));
++                const uint4 qv = __ldg(reinterpret_cast<const uint4*>(row + b * 16));
++                const uint4 out0 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.x & 0xffu) * sc, qkv_e4m3_to_f32((qv.x >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.x >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.x >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.y & 0xffu) * sc, qkv_e4m3_to_f32((qv.y >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.y >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.y >> 24) * sc));
++                const uint4 out1 = make_uint4(
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.z & 0xffu) * sc, qkv_e4m3_to_f32((qv.z >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.z >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.z >> 24) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32(qv.w & 0xffu) * sc, qkv_e4m3_to_f32((qv.w >> 8) & 0xffu) * sc),
++                    qkv_pack_bf162(qkv_e4m3_to_f32((qv.w >> 16) & 0xffu) * sc, qkv_e4m3_to_f32(qv.w >> 24) * sc));
++                *reinterpret_cast<uint4*>(dst) = out0;
++                *reinterpret_cast<uint4*>(dst + 8) = out1;
++            } else {
++                const long long row_off = PAGED
++                    ? (page_row(kv_pg, key, kv_pg.ptok, HK * NVFP4_ROW_BYTES) + static_cast<long long>(hk) * NVFP4_ROW_BYTES)
++                    : ((static_cast<long long>(key) * HK + hk) * NVFP4_ROW_BYTES);
++                const unsigned char* row = src + row_off;
++                const uint2 pk = __ldg(reinterpret_cast<const uint2*>(row + b * 8));
++                const float sc = qkv_e4m3_to_f32(__ldg(row + 128 + b)) * __ldg(reinterpret_cast<const float*>(row + 144));
++                const __nv_bfloat162 bsc = __bfloat162bfloat162(__float2bfloat16_rn(sc));
++                __nv_bfloat162 d2[8];
++                d2[0] = __hmul2(qkv_e2m1x2_to_bf162(pk.x), bsc);
++                d2[1] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 8), bsc);
++                d2[2] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 16), bsc);
++                d2[3] = __hmul2(qkv_e2m1x2_to_bf162(pk.x >> 24), bsc);
++                d2[4] = __hmul2(qkv_e2m1x2_to_bf162(pk.y), bsc);
++                d2[5] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 8), bsc);
++                d2[6] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 16), bsc);
++                d2[7] = __hmul2(qkv_e2m1x2_to_bf162(pk.y >> 24), bsc);
++                *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(d2);
++                *reinterpret_cast<uint4*>(dst + 8) = *reinterpret_cast<const uint4*>(d2 + 4);
++            }
++        }
++    };
++
++    Row* qs_wg = qs + wg * 16;
++    __nv_bfloat16 (*ps_wg)[TK + 8] = ps + wg * 16;
++    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
++    float o[8][4] = {};
++
++    while (true) {
++        {
++            const int rm = threadIdx.x >> 5;
++            const int col = threadIdx.x & 31;
++            const int p = s_ptr[rm], e = s_end[rm];
++            if (s_spr[rm] && p < e && (p + 32 > s_bbase[rm] + 64)) {
++                const int nbase = p;
++                const int i0 = nbase + col, i1 = i0 + 32;
++                const int* rids = IDS + static_cast<long long>(r0 + rm) * IDW;
++                s_buf[rm][col]      = (i0 < e) ? __ldg(rids + i0) : 0x7fffffff;
++                s_buf[rm][col + 32] = (i1 < e) ? __ldg(rids + i1) : 0x7fffffff;
++                if (col == 0) s_bbase[rm] = nbase;
++            }
++        }
++        __syncthreads();
++
++        if (threadIdx.x == 0) {
++            int p[8], e[8], sp[8], bb[8], cur[8];
++            #pragma unroll
++            for (int rm = 0; rm < 8; ++rm) {
++                p[rm] = s_ptr[rm];
++                e[rm] = s_end[rm];
++                sp[rm] = s_spr[rm];
++                bb[rm] = s_bbase[rm];
++                cur[rm] = (p[rm] < e[rm]) ? (sp[rm] ? s_buf[rm][p[rm] - bb[rm]] : p[rm]) : 0x7fffffff;
++            }
++            int k = 0, filled = 0;
++            while (k < TK) {
++                int mn0 = min(min(cur[0], cur[1]), min(cur[2], cur[3]));
++                int mn1 = min(min(cur[4], cur[5]), min(cur[6], cur[7]));
++                int mn = min(mn0, mn1);
++                if (mn == 0x7fffffff) {
++                    for (; k < TK; ++k) { key_ids[k] = -1; key_mask[k] = 0; }
++                    break;
++                }
++                const bool b4 = ((mn & 3) == 0) && (k + 4 <= TK);
++                if (b4) {
++                    bool all_ok = true;
++                    #pragma unroll
++                    for (int rm = 0; rm < 8; ++rm) {
++                        if (cur[rm] == mn) {
++                            const bool ok = sp[rm]
++                                ? (p[rm] + 3 < e[rm] && (p[rm] + 3 - bb[rm]) < 64 && s_buf[rm][p[rm] + 3 - bb[rm]] == mn + 3)
++                                : (p[rm] + 3 < e[rm]);
++                            if (!ok) all_ok = false;
++                        }
++                    }
++                    if (all_ok) {
++                        unsigned char mask = 0;
++                        #pragma unroll
++                        for (int rm = 0; rm < 8; ++rm) {
++                            if (cur[rm] == mn) {
++                                mask |= static_cast<unsigned char>(1u << rm);
++                                p[rm] += 4;
++                                cur[rm] = (p[rm] < e[rm]) ? (sp[rm] ? s_buf[rm][p[rm] - bb[rm]] : p[rm]) : 0x7fffffff;
++                            }
++                        }
++                        key_ids[k] = mn;     key_mask[k] = mask;
++                        key_ids[k+1] = mn+1; key_mask[k+1] = mask;
++                        key_ids[k+2] = mn+2; key_mask[k+2] = mask;
++                        key_ids[k+3] = mn+3; key_mask[k+3] = mask;
++                        k += 4; filled += 4;
++                        continue;
++                    }
++                }
++                unsigned char mask = 0;
++                #pragma unroll
++                for (int rm = 0; rm < 8; ++rm) {
++                    if (cur[rm] == mn) {
++                        mask |= static_cast<unsigned char>(1u << rm);
++                        p[rm]++;
++                        cur[rm] = (p[rm] < e[rm]) ? (sp[rm] ? s_buf[rm][p[rm] - bb[rm]] : p[rm]) : 0x7fffffff;
++                    }
++                }
++                key_ids[k] = mn; key_mask[k] = mask;
++                k++; filled++;
++            }
++            #pragma unroll
++            for (int rm = 0; rm < 8; ++rm) s_ptr[rm] = p[rm];
++            tile_cnt = filled;
++        }
++        __syncthreads();
++        if (tile_cnt == 0) break;
++
++        load_dequant(0);
++        __syncthreads();
++
++        constexpr int JT = TK / 32;
++        float s[JT][4] = {};
++        #pragma unroll 4
++        for (int ks = 0; ks < HD / 16; ks += 2) {
++            uint32_t a0[4], a1[4];
++            qmm_frag::ldmatrix4(a0, &qs_wg[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &qs_wg[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++            #pragma unroll
++            for (int jt = 0; jt < JT; ++jt) {
++                uint32_t b[4];
++                qmm_frag::ldmatrix4(b, &tiles_kv[warp * 8 * JT + jt * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++                qmm_frag::mma(s[jt], a0, b[0], b[1]);
++                qmm_frag::mma(s[jt], a1, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++        load_dequant(1);
++
++        float tile_m[2] = {-INFINITY, -INFINITY};
++        #pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1, row_idx = g + 8 * h, rm = wg * 4 + (row_idx >> 2);
++                const int k_slot = warp * 8 * JT + jt * 8 + 2 * t + (e & 1);
++                s[jt][e] = (key_mask[k_slot] & (1u << rm)) ? __fmul_rn(s[jt][e], SCALE) : -INFINITY;
++                tile_m[h] = fmaxf(tile_m[h], s[jt][e]);
++            }
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 1));
++            tile_m[h] = fmaxf(tile_m[h], __shfl_xor_sync(0xffffffffu, tile_m[h], 2));
++            if (t == 0) red_m[wg][warp][g + 8 * h] = tile_m[h];
++        }
++        __syncthreads();
++        float next_m[2], alpha[2], rows_l[2];
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float tm = fmaxf(fmaxf(red_m[wg][0][row], red_m[wg][1][row]), fmaxf(red_m[wg][2][row], red_m[wg][3][row]));
++            const bool active = tm != -INFINITY;
++            next_m[h] = active ? fmaxf(m[h], tm) : m[h];
++            alpha[h] = active ? (m[h] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(m[h], next_m[h]))) : 1.0f;
++            rows_l[h] = 0.0f;
++        }
++        #pragma unroll
++        for (int jt = 0; jt < JT; ++jt)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) {
++                const int h = e >> 1;
++                const float p = s[jt][e] == -INFINITY ? 0.0f : tf_exp(__fsub_rn(s[jt][e], next_m[h]));
++                rows_l[h] = __fadd_rn(rows_l[h], p);
++                ps_wg[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
++            }
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 1));
++            rows_l[h] = __fadd_rn(rows_l[h], __shfl_xor_sync(0xffffffffu, rows_l[h], 2));
++            if (t == 0) red_l[wg][warp][g + 8 * h] = rows_l[h];
++        }
++        __syncthreads();
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const int row = g + 8 * h;
++            const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[wg][0][row], red_l[wg][1][row]), red_l[wg][2][row]), red_l[wg][3][row]);
++            l[h] = __fmaf_rn(l[h], alpha[h], sum);
++            m[h] = next_m[h];
++        }
++        #pragma unroll
++        for (int q = 0; q < 8; ++q)
++            #pragma unroll
++            for (int e = 0; e < 4; ++e) o[q][e] = __fmul_rn(o[q][e], alpha[e >> 1]);
++        for (int ks = 0; ks < TK / 16; ++ks) {
++            uint32_t a[4]; qmm_frag::ldmatrix4(a, &ps_wg[lane % 16][ks * 16 + (lane / 16) * 8]);
++            #pragma unroll
++            for (int q = 0; q < 8; q += 2) {
++                uint32_t b[4]; ldmatrix4t(b, &tiles_kv[ks * 16 + lane % 16][warp * 64 + q * 8 + (lane / 16) * 8]);
++                qmm_frag::mma(o[q], a, b[0], b[1]);
++                qmm_frag::mma(o[q + 1], a, b[2], b[3]);
++            }
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int h = 0; h < 2; ++h) {
++        const int row_idx = g + 8 * h;
++        const int qr = r0 + wg * 4 + (row_idx >> 2), qh = row_idx & 3;
++        if (qr >= R) continue;
++        const long long base = (static_cast<long long>(qr) * NCH_BUF + ch) * H + hk * G + q_off + qh;
++        #pragma unroll
++        for (int q = 0; q < 8; ++q) {
++            *reinterpret_cast<float2*>(PO + base * HD + warp * 64 + q * 8 + 2 * t) = make_float2(o[q][2 * h], o[q][2 * h + 1]);
++        }
++        if (warp == 0 && t == 0) { PM[base] = m[h]; PL[base] = l[h]; }
++    }
++}
++}  // namespace fn_attn
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_chunks_q8_sparse_fp8(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q8_sparse_chunked_qkv<1>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_chunks_q8_sparse_nvfp4(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q8_sparse_chunked_qkv<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_sparse_nvfp4(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_sparse_chunked_qkv<2>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_sparse_fp8_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_sparse_chunked_qkv<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_sparse_nvfp4_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q4_sparse_chunked_qkv<2, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_chunks_q8_sparse_fp8_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q8_sparse_chunked_qkv<1, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_chunks_q8_sparse_nvfp4_paged(
++    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
++    const int* POS0, float* PO, float* PM, float* PL,
++    const int* IDS, const int* NKR, const int* SPR,
++    int H, int HK, int G, int NCH, int NCH_BUF, float SCALE, int IDW, int R, Pg kv_pg) {
++    flashnext_pdl::enter();
++    fn_attn::attn_chunks_q8_sparse_chunked_qkv<2, true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, NCH, NCH_BUF, SCALE, IDW, R, kv_pg);
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_attn_merge_nch(
++    const float* PO, const float* PM, const float* PL, __nv_bfloat16* OUT, int H, int NCH, int NCH_BUF) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
++    float m = -INFINITY, l = 0.0f, o = 0.0f;
++    for (int c = 0; c < NCH; ++c) {
++        const long long base = (static_cast<long long>(r) * NCH_BUF + c) * H + head;
++        const float cl = PL[base];
++        if (!(cl > 0.0f)) continue;
++        const float cm = PM[base];
++        const float co = PO[base * HD + d];
++        const float next = fmaxf(m, cm);
++        const float a = (m == -INFINITY) ? 0.0f : tf_exp(__fsub_rn(m, next));
++        const float b = tf_exp(__fsub_rn(cm, next));
++        o = __fmaf_rn(co, b, __fmul_rn(o, a));
++        l = __fmaf_rn(cl, b, __fmul_rn(l, a));
++        m = next;
++    }
++    OUT[(static_cast<long long>(r) * H + head) * HD + d] = __float2bfloat16_rn(__fdiv_rn(o, l));
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_pack_ids_u16(
++    const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
++    unsigned short* __restrict__ PACK, int R, int IDW, int TOP, int RATIO) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x, t = threadIdx.x;
++    if (r >= R) return;
++    const int spr = SPR[r];
++    unsigned short* pout = PACK + (size_t)r * (size_t)(TOP + 4);
++    if (t == 0) pout[0] = (unsigned short)(spr != 0 ? 1 : 0);
++    if (!spr) return;
++    const int* row_ids = IDS + (size_t)r * (size_t)IDW;
++    for (int j = t; j < TOP; j += blockDim.x) {
++        pout[1 + j] = (unsigned short)(row_ids[j * RATIO] / RATIO);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_unpack_ids_u16(
++    const unsigned short* __restrict__ PACK, const int* __restrict__ POS0,
++    int* __restrict__ IDS, int* __restrict__ NKR, int* __restrict__ SPR,
++    int R, int IDW, int TOP, int RATIO) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x, t = threadIdx.x;
++    if (r >= R) return;
++    const unsigned short* pin = PACK + (size_t)r * (size_t)(TOP + 4);
++    const int end = POS0[0] + r + 1;
++    const int comp = end / RATIO;
++    if (pin[0] == 0) {
++        if (t == 0) {
++            NKR[r] = end;
++            SPR[r] = 0;
++        }
++        return;
++    }
++    int* row_ids = IDS + (size_t)r * (size_t)IDW;
++    for (int j = t; j < TOP; j += blockDim.x) {
++        const int base = (int)pin[1 + j] * RATIO;
++        if (RATIO == 4) {
++            *reinterpret_cast<int4*>(row_ids + j * 4) = make_int4(base, base + 1, base + 2, base + 3);
++        } else {
++            for (int u = 0; u < RATIO; ++u) row_ids[j * RATIO + u] = base + u;
++        }
++    }
++    if (t < RATIO) {
++        const int tail = RATIO * comp + t;
++        if (tail < end) row_ids[TOP * RATIO + t] = tail;
++    }
++    if (t == 0) {
++        NKR[r] = TOP * RATIO + end - RATIO * comp;
++        SPR[r] = 1;
++    }
++}
+diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
+index 152d641e..8dc61151 100644
+--- a/zig/src/families/flashnext/forward_graph.zig
++++ b/zig/src/families/flashnext/forward_graph.zig
+@@ -23,8 +23,36 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
+     try state.admit(tokens.len);
+     errdefer state.poison();
+     var h = try o.embed(tokens, g.hidden, g.streams);
++    var capturing = false;
++    var repl_prefill = false;
++    var cap_h_in: @TypeOf(h) = h;
++    errdefer if (capturing) {
++        if (comptime @hasDecl(@TypeOf(o.*), "abortTailCapture")) o.abortTailCapture();
++    } else if (repl_prefill) {
++        if (comptime @hasDecl(@TypeOf(o.*), "endReplPrefill")) o.endReplPrefill();
++    };
+     for (g.layers, 0..) |layer, i| {
+         if (layer.ple) h = try o.ple(i, state, tokens, h);
++        if (i == 0 and g.layers.len > 2 and h.rows >= 64) {
++            if (comptime @hasDecl(@TypeOf(o.*), "beginReplPrefill")) {
++                repl_prefill = try o.beginReplPrefill(h);
++            }
++        }
++        if (i == 1 and g.layers.len > 2 and !repl_prefill) {
++            if (comptime @hasDecl(@TypeOf(o.*), "tryReplayTail")) {
++                if (try o.tryReplayTail(state, h, g.layers.len)) |cached_logits| {
++                    try state.advanced(tokens);
++                    return cached_logits;
++                }
++                cap_h_in = h;
++                capturing = try o.beginTailCapture(state, h);
++            }
++            if (!capturing) {
++                if (comptime @hasDecl(@TypeOf(o.*), "beginReplPrefill")) {
++                    repl_prefill = try o.beginReplPrefill(h);
++                }
++            }
++        }
+         const attention = try hyper(o, g, i, .attention, h, true);
+         const branch = switch (layer.kind) {
+             .linear_attention => try o.delta(i, state, attention.mixed),
+@@ -38,9 +66,24 @@ pub fn forward(o: anytype, g: Geometry, state: anytype, tokens: []const u32) !@T
+         };
+         h = try o.writeback(h, y, mlp.injection.?);
+         if (@hasDecl(@TypeOf(o.*), "finishLayer")) try o.finishLayer(h);
++        if (capturing and i >= 1 and i + 1 < g.layers.len) {
++            if (comptime @hasDecl(@TypeOf(o.*), "splitTailCapture")) {
++                try o.splitTailCapture(i);
++            }
++        }
++    }
++    if (repl_prefill) {
++        repl_prefill = false;
++        if (comptime @hasDecl(@TypeOf(o.*), "endReplPrefill")) o.endReplPrefill();
+     }
+     const readout = try hyper(o, g, 0, .readout, h, false);
+     const logits = try o.head(readout.mixed);
++    if (capturing) {
++        capturing = false;
++        if (comptime @hasDecl(@TypeOf(o.*), "endTailCapture")) {
++            try o.endTailCapture(state, cap_h_in, logits);
++        }
++    }
+     try state.advanced(tokens);
+     return logits;
+ }

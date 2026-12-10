@@ -1,0 +1,95 @@
+Qwen4-35B-A3B-EXL3-SM86
+Copyright 2026 palmfuture
+
+This repository's own scripts, benchmark utilities, documentation, and original
+patch additions/modifications are licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+This project builds on and patches third-party work, which retains its original
+copyrights and licenses. Verbatim upstream notices are preserved in
+THIRD_PARTY_NOTICES/.
+
+--------------------------------------------------------------------------------
+1. TensorFold (Upstream Engine Patched by patches/0001..0016-*.patch)
+   https://github.com/ashhart/TensorFold (pinned commit d0a52a25)
+
+   Verbatim upstream NOTICE (also stored at THIRD_PARTY_NOTICES/TensorFold-NOTICE.txt):
+
+     TensorFold
+     Copyright 2026 TensorFold contributors
+     https://github.com/ashhart/TensorFold
+
+     TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
+     Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
+     MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
+     THIRD_PARTY_NOTICES.md.
+
+   The modular patch series in patches/ (0001..0016-*.patch) modifies TensorFold's
+   source tree and quotes upstream lines as diff context. Original additions and
+   modifications by palmfuture (2026) are licensed under the Apache License,
+   Version 2.0; upstream TensorFold code modified or quoted by the patches
+   remains under TensorFold's original licenses (Apache-2.0 and, for pre-0.6.0
+   code, the MIT License in THIRD_PARTY_NOTICES/TensorFold-MIT.txt).
+
+   Upstream TensorFold also carries third-party notices including MiaAI-Lab
+   (MIT License; verbatim copies preserved at THIRD_PARTY_NOTICES/MiaAI-Lab-MIT.txt
+   and THIRD_PARTY_NOTICES/Mia-FlashNext-MIT.txt). When redistributing a patched
+   TensorFold source tree or binary, retain TensorFold's LICENSE, LICENSES/,
+   NOTICE, and THIRD_PARTY_NOTICES.md alongside this NOTICE.
+
+--------------------------------------------------------------------------------
+2. Qwen4-35B-A3B (Base Model Weights — Not Bundled)
+   https://huggingface.co/Qwen/Qwen4-35B-A3B
+   Copyright Qwen Team, Alibaba Group
+   Licensed under the Apache License, Version 2.0.
+
+   The EXL3 checkpoints served by this recipe
+   (palmfuture/Qwen4-35B-A3B-EXL3-3.5bpw and palmfuture/Qwen4-35B-A3B-EXL3-4.0bpw)
+   are quantized derivatives of Qwen/Qwen4-35B-A3B and remain subject to the
+   Apache License, Version 2.0. No model weights are stored in this repository.
+
+--------------------------------------------------------------------------------
+3. ExLlamaV3 / EXL3 Quantization Format (Not Bundled)
+   https://github.com/turboderp-org/exllamav3 (v1.7.1, commit e79f70a)
+   Copyright (c) 2025 Turboderp and ExLlamaV3 contributors
+   Licensed under the MIT License (see THIRD_PARTY_NOTICES/ExLlamaV3-MIT.txt).
+
+   ExLlamaV3 defines the EXL3 trellis quantization format (building on QTIP,
+   Tseng et al., 2024, arXiv:2406.11235) and was used to quantize the model
+   checkpoints served by this recipe. This repository bundles no ExLlamaV3
+   source file, and the patch additions do not copy ExLlamaV3 code. However,
+   the upstream TensorFold files that patches 0003 and 0010 modify
+   (zig/kernels/cuda/exl3_*.cu, exl3_*.cuh, zig/src/cuda/exl3*.zig) are marked
+   upstream as ported from or written after ExLlamaV3 and carry its attribution
+   (MIT License, Copyright (c) 2025 Turboderp). The MIT text is preserved in
+   THIRD_PARTY_NOTICES/ExLlamaV3-MIT.txt.
+
+--------------------------------------------------------------------------------
+4. Recipe Structure Inspiration & External Runtime Dependencies (Not Redistributed)
+   - MiaAI-Lab (https://github.com/MiaAI-Lab, MIT License; see also
+     THIRD_PARTY_NOTICES/MiaAI-Lab-MIT.txt): Inspiration only for the clean
+     start.sh / stop.sh / scripts/config.sh / patches/ directory layout. The
+     patch additions in this repository copy no MiaAI-Lab code. Upstream
+     TensorFold files the patches modify (e.g., zig/kernels/cuda/exl3_prompt.cuh,
+     zig/src/cuda/exl3_prompt.zig) include code adapted from MiaAI-Lab recipes
+     (MIT and, for some files, Apache-2.0 with its own NOTICE); see TensorFold's
+     THIRD_PARTY_NOTICES.md at d0a52a25.
+   - Zig (https://ziglang.org, MIT License, Zig Software Foundation & contributors):
+     external build toolchain required by scripts/build.sh. Not redistributed;
+     install separately.
+   - xgrammar (https://github.com/mlc-ai/xgrammar, Apache-2.0, MLC-AI team):
+     optional structured-output library linked by upstream TensorFold.
+     Not redistributed; install separately.
+   - NVIDIA CUDA Toolkit & cuBLASLt (NVIDIA Software License Agreement / CUDA EULA):
+     external GPU compute runtime. Not redistributed; install separately.
+   - NVIDIA NCCL (BSD-3-Clause License):
+     external multi-GPU collective library. Not redistributed; install separately.
+   - NVIDIA open-gpu-kernel-modules & aikitoria P2P patch (MIT / GPLv2 dual):
+     optional host kernel driver for PCIe P2P on consumer GPUs. Not redistributed;
+     install separately.
+
+   NVIDIA EULA Notice: This repository does NOT patch, bundle, or redistribute
+   libcuda.so.1 or any NVIDIA proprietary binary. The optional P2P_LIB hook in
+   start.sh / scripts/config.sh only points to a user-supplied host directory
+   when explicitly present; patching NVIDIA's proprietary libcuda.so.1 may
+   conflict with the NVIDIA CUDA EULA. The recipe operates without P2P_LIB.

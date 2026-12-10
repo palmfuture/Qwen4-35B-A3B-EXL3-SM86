@@ -1,0 +1,65 @@
+# 0016: Server 48-image request body and encoded image-bytes limits
+#
+# Modified by palmfuture, 2026.
+# Original additions and modifications are licensed under the Apache License,
+# Version 2.0 (see LICENSE and NOTICE). Upstream TensorFold lines remain under
+# TensorFold's original licenses (see THIRD_PARTY_NOTICES/).
+#
+# Raises the HTTP request body cap (32 MiB -> 192 MiB) and per-request encoded
+# image bytes limit (20 MiB -> 128 MiB) so multi-turn and single-turn sessions
+# with up to 48 high-resolution images are accepted cleanly.
+#
+# Files:
+#   - zig/src/server/http_body.zig
+#   - zig/src/server/images.zig
+
+diff --git a/zig/src/server/http_body.zig b/zig/src/server/http_body.zig
+index 128f4339..36e9fa84 100644
+--- a/zig/src/server/http_body.zig
++++ b/zig/src/server/http_body.zig
+@@ -5,7 +5,7 @@ const errors = @import("errors.zig");
+ const Conn = @import("http_conn.zig").Conn;
+ const Allocator = std.mem.Allocator;
+ 
+-pub const limit = 32 * 1024 * 1024;
++pub const limit = 192 * 1024 * 1024;
+ /// A body no route reads is taken only to keep the connection in step, so it gets a small cap of its own.
+ pub const unread_limit = 64 * 1024;
+ const metadata_limit = 65536;
+diff --git a/zig/src/server/images.zig b/zig/src/server/images.zig
+index d0def1b3..1a5de3bb 100644
+--- a/zig/src/server/images.zig
++++ b/zig/src/server/images.zig
+@@ -14,7 +14,7 @@ const Cx = errors.Cx;
+ 
+ /// images.py's limits: an image's and a request's encoded bytes, and the visual tokens of a low-detail image.
+ pub const max_image_bytes = 10 << 20;
+-pub const max_request_bytes = 20 << 20;
++pub const max_request_bytes = 128 << 20;
+ const low_detail_tokens = 256;
+ 
+ /// A request's encoded image bytes: each image's and all of them together; the defaults are chat's.
+@@ -88,9 +88,9 @@ pub const Fetch = struct {
+ pub fn sourceBytes(cx: *Cx, fetch: ?Fetch, url: []const u8, limits: ByteLimits, used: usize, deadline: std.Io.Timestamp) errors.Refused![]const u8 {
+     const limit = @min(limits.each, limits.total - used);
+     if (std.ascii.startsWithIgnoreCase(url, "data:")) {
+-        if (limits.isChat()) { // images.py's words: the image's own cap, then the request's 20 MB
++        if (limits.isChat()) { // images.py's words: the image's own cap, then the request's 128 MB
+             const bytes = try dataBytes(cx, url);
+-            if (bytes.len > limit) return cx.refuse("the request's images exceed 20 MB encoded");
++            if (bytes.len > limit) return cx.refuse("the request's images exceed 128 MB encoded");
+             return bytes;
+         }
+         return dataBytesOf(cx, url, limit, "image") catch |e| {
+@@ -361,9 +361,9 @@ test "data URLs decode; remote URLs are refused" {
+         try std.testing.expectError(error.Refused, sourceBytes(&cx, null, u, .{}, 0, never));
+         try std.testing.expectEqualStrings("images require data URLs or public HTTPS URLs", cx.message);
+     }
+-    // chat's limits keep images.py's words: 3 bytes past the 2 left of the request's 20 MB
++    // chat's limits keep images.py's words: 3 bytes past the 2 left of the request's 128 MB
+     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{}, max_request_bytes - 2, never));
+-    try std.testing.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
++    try std.testing.expectEqualStrings("the request's images exceed 128 MB encoded", cx.message);
+     // a route with its own limits is told which limit it crossed
+     try std.testing.expectError(error.Refused, sourceBytes(&cx, null, "data:,abc", .{ .each = 2, .total = 32 << 20 }, 0, never));
+     try std.testing.expectEqualStrings("image is empty or exceeds the encoded byte limit of 2 bytes", cx.message);

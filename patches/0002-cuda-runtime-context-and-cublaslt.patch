@@ -1,0 +1,141 @@
+# CUDA driver ABI, context helpers, and cuBLASLt BF16 GEMM auto-tune
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Adds CUDA driver ABI bindings, peer-access/context helpers, and cuBLASLt BF16 GEMM workspace + algorithm auto-tuning.
+# Files (3): zig/src/cuda/abi.zig, zig/src/cuda/context.zig, zig/src/cuda/cublaslt.zig
+
+diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
+index 2204420a..790caef6 100644
+--- a/zig/src/cuda/abi.zig
++++ b/zig/src/cuda/abi.zig
+@@ -187,6 +187,8 @@ pub const Api = struct {
+     cuCtxGetCurrent: *const fn (*Context) callconv(.c) R,
+     cuCtxGetDevice: *const fn (*Device) callconv(.c) R,
+     cuCtxSynchronize: *const fn () callconv(.c) R,
++    cuDeviceCanAccessPeer: *const fn (*c_int, Device, Device) callconv(.c) R,
++    cuCtxEnablePeerAccess: *const fn (Context, c_uint) callconv(.c) R,
+     cuMemGetInfo_v2: *const fn (*usize, *usize) callconv(.c) R,
+     cuMemAlloc_v2: *const fn (*DevicePtr, usize) callconv(.c) R,
+     cuMemFree_v2: *const fn (DevicePtr) callconv(.c) R,
+diff --git a/zig/src/cuda/context.zig b/zig/src/cuda/context.zig
+index f7252a96..c8bdc480 100644
+--- a/zig/src/cuda/context.zig
++++ b/zig/src/cuda/context.zig
+@@ -121,6 +121,15 @@ pub const Context = struct {
+         return @import("context_health.zig").healthy(self.d, self.handle);
+     }
+ 
++    pub fn enablePeerAccess(self: *const Context, peer: *const Context) Error!void {
++        var can: c_int = 0;
++        try self.d.check(self.d.api.cuDeviceCanAccessPeer(&can, self.device, peer.device), "cuDeviceCanAccessPeer");
++        if (can == 0) return error.Invalid;
++        try self.makeCurrent();
++        const rc = self.d.api.cuCtxEnablePeerAccess(peer.handle, 0);
++        if (rc != abi.success and rc != 704) try self.d.check(rc, "cuCtxEnablePeerAccess");
++    }
++
+     pub fn synchronize(self: *const Context) Error!void {
+         try self.d.synchronize();
+     }
+diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
+index b61f51e5..b9393ae4 100644
+--- a/zig/src/cuda/cublaslt.zig
++++ b/zig/src/cuda/cublaslt.zig
+@@ -3,6 +3,8 @@
+ const std = @import("std");
+ const platform = @import("sys");
+ const abi = @import("abi.zig");
++const driver_mod = @import("driver.zig");
++const stream_mod = @import("stream.zig");
+ 
+ pub const Status = c_int;
+ pub const Handle = ?*opaque {};
+@@ -283,6 +285,85 @@ pub const Gemm = struct {
+         return g;
+     }
+ 
++    pub fn initTuned(lt: *const Library, handle: Handle, s: Spec, workspace_limit: usize, drv: *const driver_mod.Driver, a_ptr: abi.DevicePtr, b_ptr: abi.DevicePtr, c_ptr: abi.DevicePtr, ws_ptr: abi.DevicePtr, st: stream_mod.Stream) Error!Gemm {
++        if (s.m == 0 or s.n == 0 or s.k == 0 or s.batch == 0) return error.Invalid;
++        var g: Gemm = undefined;
++        g.lt = lt;
++        g.handle = handle;
++        const api = lt.api;
++        try lt.check(api.cublasLtMatmulDescCreate(&g.desc, compute_32f, .f32), "cublasLtMatmulDescCreate");
++        errdefer _ = api.cublasLtMatmulDescDestroy(g.desc);
++        const ta: c_int = @backingInt(s.ta);
++        const tb: c_int = @backingInt(s.tb);
++        try lt.check(api.cublasLtMatmulDescSetAttribute(g.desc, desc_transa, &ta, @sizeOf(c_int)), "set transa");
++        try lt.check(api.cublasLtMatmulDescSetAttribute(g.desc, desc_transb, &tb, @sizeOf(c_int)), "set transb");
++        g.a = try layout(lt, s.a, if (s.ta == .n) s.m else s.k, if (s.ta == .n) s.k else s.m, s.lda, s.batch, s.sa);
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.a);
++        g.b = try layout(lt, s.b, if (s.tb == .n) s.k else s.n, if (s.tb == .n) s.n else s.k, s.ldb, s.batch, s.sb);
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.b);
++        g.c = try layout(lt, s.c, s.m, s.n, s.ldc, s.batch, s.sc);
++        errdefer _ = api.cublasLtMatrixLayoutDestroy(g.c);
++        var pref: Preference = null;
++        try lt.check(api.cublasLtMatmulPreferenceCreate(&pref), "cublasLtMatmulPreferenceCreate");
++        defer _ = api.cublasLtMatmulPreferenceDestroy(pref);
++        const limit: u64 = workspace_limit;
++        try lt.check(api.cublasLtMatmulPreferenceSetAttribute(pref, pref_max_workspace_bytes, &limit, @sizeOf(u64)), "set workspace");
++        var found: [16]Heuristic = undefined;
++        var count: c_int = 0;
++        try lt.check(api.cublasLtMatmulAlgoGetHeuristic(handle, g.desc, g.a, g.b, g.c, g.c, pref, 16, &found, &count), "cublasLtMatmulAlgoGetHeuristic");
++        const cnt_u: usize = @intCast(@max(0, count));
++        var best_idx: usize = cnt_u;
++        for (0..cnt_u) |ci| {
++            if (found[ci].state == 0 and found[ci].workspace_size <= workspace_limit) {
++                best_idx = ci;
++                break;
++            }
++        }
++        if (best_idx >= cnt_u) return error.NoAlgorithm;
++        if (cnt_u > 1 and s.n >= 256 and a_ptr != 0 and b_ptr != 0 and c_ptr != 0 and c_ptr != a_ptr and c_ptr != b_ptr and ws_ptr != 0) {
++            if (stream_mod.Event.init(drv, true)) |ev0_val| {
++                var ev0 = ev0_val;
++                defer ev0.deinit();
++                if (stream_mod.Event.init(drv, true)) |ev1_val| {
++                    var ev1 = ev1_val;
++                    defer ev1.deinit();
++                    const one: f32 = 1.0;
++                    const zero: f32 = 0.0;
++                    var best_ms: f32 = std.math.inf(f32);
++                    var h0_ms: f32 = 0.0;
++                    const max_cand = @min(cnt_u, @as(usize, 12));
++                    for (0..max_cand) |ci| {
++                        if (found[ci].state != 0 or found[ci].workspace_size > workspace_limit) continue;
++                        if (api.cublasLtMatmul(handle, g.desc, &one, a_ptr, g.a, b_ptr, g.b, &zero, c_ptr, g.c, c_ptr, g.c, &found[ci].algo, ws_ptr, workspace_limit, st.handle) != 0) continue;
++                        ev0.record(st) catch break;
++                        var rep_ok = true;
++                        for (0..3) |_| {
++                            if (api.cublasLtMatmul(handle, g.desc, &one, a_ptr, g.a, b_ptr, g.b, &zero, c_ptr, g.c, c_ptr, g.c, &found[ci].algo, ws_ptr, workspace_limit, st.handle) != 0) {
++                                rep_ok = false;
++                                break;
++                            }
++                        }
++                        if (!rep_ok) continue;
++                        ev1.record(st) catch break;
++                        ev1.synchronize() catch break;
++                        const ms = stream_mod.Event.elapsedMs(ev0, ev1) catch break;
++                        if (ci == 0) h0_ms = ms;
++                        if (ms < best_ms) {
++                            best_ms = ms;
++                            best_idx = ci;
++                        }
++                    }
++                    if (best_idx != 0 and h0_ms > 0.0) {
++                        std.log.info("cublaslt-tune: m={d} n={d} k={d} ldc={d} picked #{d}/{d} ({d:.3}ms vs h0 {d:.3}ms)", .{ s.m, s.n, s.k, s.ldc, best_idx, cnt_u, best_ms / 3.0, h0_ms / 3.0 });
++                    }
++                } else |_| {}
++            } else |_| {}
++        }
++        g.algo = found[best_idx].algo;
++        g.workspace_need = found[best_idx].workspace_size;
++        return g;
++    }
++
+     pub fn deinit(g: *Gemm) void {
+         const api = g.lt.api;
+         _ = api.cublasLtMatrixLayoutDestroy(g.c);

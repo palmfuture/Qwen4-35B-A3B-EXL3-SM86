@@ -1,0 +1,855 @@
+# Native ThaiGuardV2.2 CUDA logits penalty kernel and state machine
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Adds tf_thai_guard_rows CUDA penalty kernel, MTP-exact ThaiGuardV2.2 state machine (strict/tech/code Thai + foreign-script guard), and cuda_draw hook.
+# Files (3): zig/kernels/cuda/sample_penalties.cuh, zig/src/families/qwen4/thai_guard.zig, zig/src/families/qwen4/cuda_draw.zig
+
+diff --git a/zig/kernels/cuda/sample_penalties.cuh b/zig/kernels/cuda/sample_penalties.cuh
+index 102a29c1..73beeaf0 100644
+--- a/zig/kernels/cuda/sample_penalties.cuh
++++ b/zig/kernels/cuda/sample_penalties.cuh
+@@ -8,3 +8,31 @@ extern "C" __global__ void __launch_bounds__(256) tf_penalize_rows(__nv_bfloat16
+     __nv_bfloat16* x = L + static_cast<size_t>(ROW[i]) * V + TOK[i];
+     *x = __float2bfloat16(__bfloat162float(*x) - SUB[i]);
+ }
++
++// ThaiGuardV2.2: vectorized bias addition on bf16 logits [rows, V].
++// TABLES holds 6 contiguous float[V] tables:
++//   0: glued, 1: spaced_strict, 2: bare_after_br, 3: third_lang, 4: first_tok, 5: foreign_script
++// MASKS[row] selects which tables apply to that row (0 = no-op).
++extern "C" __global__ void __launch_bounds__(256) tf_thai_guard_rows(__nv_bfloat16* __restrict__ L, unsigned V,
++                                                                     const float* __restrict__ TABLES,
++                                                                     const unsigned char* __restrict__ MASKS,
++                                                                     unsigned rows) {
++    const unsigned row = blockIdx.y;
++    if (row >= rows) return;
++    const unsigned char mask = MASKS[row];
++    if (mask == 0u) return;
++    const unsigned col = blockIdx.x * blockDim.x + threadIdx.x;
++    if (col >= V) return;
++    const size_t stride = static_cast<size_t>(V);
++    float bias = 0.0f;
++    if (mask & 1u) bias += TABLES[0 * stride + col];
++    if (mask & 2u) bias += TABLES[1 * stride + col];
++    if (mask & 4u) bias += TABLES[2 * stride + col];
++    if (mask & 8u) bias += TABLES[3 * stride + col];
++    if (mask & 16u) bias += TABLES[4 * stride + col];
++    if (mask & 32u) bias += TABLES[5 * stride + col];
++    if (bias != 0.0f) {
++        __nv_bfloat16* x = L + static_cast<size_t>(row) * stride + col;
++        *x = __float2bfloat16(__bfloat162float(*x) + bias);
++    }
++}
+diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
+index 8c98d7bb..b6752d86 100644
+--- a/zig/src/families/qwen4/cuda_draw.zig
++++ b/zig/src/families/qwen4/cuda_draw.zig
+@@ -4,12 +4,14 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+     const Tensor = @import("arena.zig").Arena(B).Tensor;
+     return struct {
+         const Self = @This();
++        pub const TG = @import("thai_guard.zig");
+         backend: *B,
+         vocab: usize,
+         rows: usize,
+         words: usize,
+         output: B.Buffer = undefined,
+         meta: B.Buffer = undefined,
++        slice_scratch: ?B.Buffer = null,
+         sample: C.Module = undefined,
+         argmax: C.Module = undefined,
+         modules: usize = 0,
+@@ -17,10 +19,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+         draws: C.sample.Draws = undefined,
+         greedy: C.Function = undefined,
+         mask: C.Function = undefined,
++        tg_fn: ?C.Function = null,
++        thai_guard: ?TG.ThaiGuard = null,
++        tg_tables: ?B.Buffer = null,
++        tg_masks: ?B.Buffer = null,
+         pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
+-            if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
++            if (vocab == 0 or rows == 0 or rows > 1024 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
+             const metadata = try std.math.mul(usize, rows, @sizeOf(C.sample.Rule) + 4 + 4 * ((vocab + 31) / 32));
+-            return std.math.add(usize, metadata, try std.math.mul(usize, try std.math.add(usize, rows, streams), 4));
++            var total = try std.math.add(usize, metadata, try std.math.mul(usize, try std.math.add(usize, rows, streams), 4));
++            if (TG.enabledFromEnv()) {
++                total = try std.math.add(usize, total, try std.math.mul(usize, vocab, TG.num_tables * 4) + rows);
++            }
++            return total;
+         }
+         pub fn load(b: *B, vocab: usize, rows: usize, streams: usize, sample: []const u8, argmax: []const u8) !Self {
+             _ = try bytes(vocab, rows, streams);
+@@ -34,15 +44,68 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+             out.draws = try C.sample.Draws.resolve(out.sample);
+             if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
+             out.mask = try out.sample.function("tf_grammar_mask");
++            out.tg_fn = out.sample.function("tf_thai_guard_rows") catch null;
+             out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
+             if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
+             out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
+             out.buffers = 1;
+             out.output = try b.allocate((rows + streams) * 4);
+             out.buffers = 2;
++            if (out.draws.slices != null) {
++                out.slice_scratch = try b.allocate(rows * C.sample.Draws.row_scratch);
++            }
+             return out;
+         }
++        pub fn initThaiGuard(d: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
++            if (!TG.enabledFromEnv()) return;
++            if (d.tg_fn == null) return;
++            var loaded = TG.ThaiGuard.load(a, io, dir, d.vocab) catch |err| {
++                std.log.warn("Qwen4: ThaiGuard disabled ({s})", .{@errorName(err)});
++                return;
++            };
++            errdefer loaded.guard.deinit();
++            defer a.free(loaded.tables);
++            try d.backend.enter();
++            const tables_buf = try d.backend.upload(std.mem.sliceAsBytes(loaded.tables));
++            errdefer d.backend.release(tables_buf);
++            const masks_buf = try d.backend.allocate(d.rows);
++            errdefer d.backend.release(masks_buf);
++            d.thai_guard = loaded.guard;
++            d.tg_tables = tables_buf;
++            d.tg_masks = masks_buf;
++            std.log.info("Qwen4 ThaiGuardV2.2: ON (glued={d}, strict={d}, bare_br={d}, third={d}, first={d}, foreign={d})", .{
++                loaded.counts[0], loaded.counts[1], loaded.counts[2], loaded.counts[3], loaded.counts[4], loaded.counts[5],
++            });
++        }
++        pub fn hasThaiGuard(d: *const Self) bool {
++            return d.thai_guard != null and d.tg_tables != null and d.tg_masks != null and d.tg_fn != null;
++        }
++        pub fn applyThaiGuard(d: *Self, logits: Tensor, masks: []const u8) !void {
++            if (!d.hasThaiGuard() or masks.len == 0) return;
++            if (masks.len > d.rows or logits.rows != masks.len or logits.width != d.vocab or logits.kind != .bf16) return error.Qwen4DrawShape;
++            var any = false;
++            for (masks) |m| if (m != 0) {
++                any = true;
++                break;
++            };
++            if (!any) return;
++            try d.backend.enter();
++            try d.backend.write(d.tg_masks.?, 0, masks);
++            const ptr = try logits.buffer.at(logits.offset);
++            var args: C.Args = .{};
++            args.add(ptr);
++            args.add(@as(u32, @intCast(d.vocab)));
++            args.add(d.tg_tables.?.ptr);
++            args.add(d.tg_masks.?.ptr);
++            args.add(@as(u32, @intCast(masks.len)));
++            const gx: u32 = @intCast((d.vocab + 255) / 256);
++            try C.launch.launch(d.tg_fn.?, .{ .grid = .{ .x = gx, .y = @intCast(masks.len) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
++        }
+         pub fn deinitDrained(d: *Self) void {
++            if (d.tg_masks) |m| d.backend.release(m);
++            if (d.tg_tables) |t| d.backend.release(t);
++            if (d.thai_guard) |*tg| tg.deinit();
++            if (d.slice_scratch) |s| d.backend.release(s);
+             if (d.buffers == 2) d.backend.release(d.output);
+             if (d.buffers > 0) d.backend.release(d.meta);
+             if (d.modules == 2) d.argmax.unload();
+@@ -59,7 +122,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+             if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
+             if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
+             try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
+-            var pos: [128]i32 = undefined;
++            var pos: [1024]i32 = undefined;
+             for (positions, 0..) |p, i| {
+                 if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
+                 pos[i] = @intCast(p - 1);
+@@ -78,11 +141,11 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+                 try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+             }
+             if (C.sample.ruleFor(sampling)) |rule| {
+-                const rules: [128]C.sample.Rule = @splat(rule);
++                const rules: [1024]C.sample.Rule = @splat(rule);
+                 try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
+                 const off = d.rows * @sizeOf(C.sample.Rule);
+                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
+-                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
++                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
+             } else {
+                 var args: C.Args = .{};
+                 args.add(ptr);
+diff --git a/zig/src/families/qwen4/thai_guard.zig b/zig/src/families/qwen4/thai_guard.zig
+new file mode 100644
+index 00000000..406eaeda
+--- /dev/null
++++ b/zig/src/families/qwen4/thai_guard.zig
+@@ -0,0 +1,672 @@
++//! Native ThaiGuardV2.2 logits processor for Qwen4 CUDA serving:
++//! - Parses ONLY the last user turn (<|im_start|>user\n ... <|im_end|>) so English system prompts/tool schemas do not disable Thai guards.
++//! - Tool-call safe: disables all penalties inside <tool_call>...</tool_call>.
++//! - Four coordinated rules:
++//!   1. glued (-12.0 / -8.0): after a token ending with a Thai char, penalize tokens starting with ASCII alpha or _alpha.
++//!   2. strict_thai (-4.5 / -1.5 / -8.0 / -10.0 / first -4.0): pure-Thai user turns after </think>.
++//!   3. tech_thai (-10.0 3rd-lang, -8.0 hard-bridge Latin, -8.0 non-ASCII Latin): Thai-majority technical turns after </think>.
++//!   4. foreign_script (-10.0 CJK/Kana/Hangul/Cyrillic): ANY Thai user turn (including tech_thai and code_thai) unless the user asks for or writes foreign scripts; active in both thinking and answer phases (off in <tool_call>).
++const std = @import("std");
++
++pub const num_tables: usize = 6;
++pub const mask_glued: u8 = 1 << 0;
++pub const mask_spaced_strict: u8 = 1 << 1;
++pub const mask_bare_after_br: u8 = 1 << 2;
++pub const mask_third_lang: u8 = 1 << 3;
++pub const mask_first_tok: u8 = 1 << 4;
++pub const mask_foreign_script: u8 = 1 << 5;
++
++const flag_ends_thai: u8 = 1 << 0;
++const flag_has_thai: u8 = 1 << 1;
++const flag_is_bridge: u8 = 1 << 2;
++const flag_is_hard_bridge: u8 = 1 << 3;
++const flag_has_latin: u8 = 1 << 4;
++const flag_exempt_code: u8 = 1 << 5;
++const flag_exempt_script: u8 = 1 << 6;
++
++pub const StreamState = struct {
++    strict_thai: bool = false,
++    tech_thai: bool = false,
++    foreign_guard: bool = false,
++    answer: bool = false,
++    in_thai: bool = false,
++    seen_content: bool = false,
++    in_tool: bool = false,
++};
++
++pub const Penalties = struct {
++    glued: f32 = 12.0,
++    low: f32 = 4.5,
++    cap: f32 = 1.5,
++    punct: f32 = 8.0,
++    third: f32 = 10.0,
++    foreign: f32 = 10.0,
++    first: f32 = 4.0,
++};
++
++const third_lang_words = [_][]const u8{
++    "enquanto", "mientras", "sambil", "masih", "sedikit", "voller", "corredor", "corredores",
++    "xanh", "antes", "cuando", "dentro", "apenas", "quien", "lalu", "telah", "nhanh", "khi",
++    "ela", "ele", "qua", "pendant", "tuttavia", "mentre", "selama", "sedangkan", "namun",
++    "tetapi", "porque", "pero", "donde", "hacia", "sobre", "desde", "entre", "hasta",
++    "avec", "dans", "pour", "sans", "mais", "alors", "nicht", "oder", "aber", "und",
++    "c\xc3\xbba", "nh\xc6\xb0ng", "\xc4\x91ang", "kh\xc3\xb4ng", "r\xe1\xba\xa5t", "v\xe1\xbb\x9bi",
++    "trong", "nh\xe1\xbb\xafng", "m\xe1\xbb\x99t", "ng\xc6\xb0\xe1\xbb\x9di",
++};
++
++const exempt_code_keywords = [_][]const u8{
++    "อังกฤษ", "แปล", "โค้ด", "ฟังก์ชัน", "โปรแกรม", "สคริปต์", "ตัวแปร",
++    "english", "translat", "python", "javascript", "typescript", "json", "html", "css",
++    "sql", "bash", "regex", "code", "function", "script",
++};
++
++const exempt_script_keywords = [_][]const u8{
++    "จีน", "ญี่ปุ่น", "เกาหลี", "เวียดนาม", "รัสเซีย", "ฝรั่งเศส", "เยอรมัน", "สเปน", "อาหรับ",
++    "chinese", "japanese", "korean", "vietnam", "russian",
++    "kanji", "hanzi", "hiragana", "katakana", "hangul", "cyrillic", "pinyin", "romaji",
++};
++
++pub fn enabledFromEnv() bool {
++    const raw = std.c.getenv("TF_THAI_GUARD") orelse return false;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
++}
++
++fn envF32(name: [:0]const u8, default: f32) f32 {
++    const raw = std.c.getenv(name) orelse return default;
++    const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++    return std.fmt.parseFloat(f32, s) catch default;
++}
++
++pub fn penaltiesFromEnv() Penalties {
++    return .{
++        .glued = envF32("THAI_GUARD_GLUED", 12.0),
++        .low = envF32("THAI_GUARD_SPACED", 4.5),
++        .cap = envF32("THAI_GUARD_SPACED_CAP", 1.5),
++        .punct = envF32("THAI_GUARD_PUNCT_SWITCH", 8.0),
++        .third = envF32("THAI_GUARD_THIRD_LANG", 10.0),
++        .foreign = envF32("THAI_GUARD_FOREIGN_SCRIPT", 10.0),
++        .first = envF32("THAI_GUARD_FIRST", 4.0),
++    };
++}
++
++fn buildByteDecoder() [512]u16 {
++    var map: [512]u16 = @splat(0xFFFF);
++    var in_bs: [256]bool = @splat(false);
++    var b: usize = 33;
++    while (b <= 126) : (b += 1) {
++        in_bs[b] = true;
++        map[b] = @intCast(b);
++    }
++    b = 161;
++    while (b <= 172) : (b += 1) {
++        in_bs[b] = true;
++        map[b] = @intCast(b);
++    }
++    b = 174;
++    while (b <= 255) : (b += 1) {
++        in_bs[b] = true;
++        map[b] = @intCast(b);
++    }
++    var n: usize = 0;
++    for (0..256) |i| {
++        if (!in_bs[i]) {
++            map[256 + n] = @intCast(i);
++            n += 1;
++        }
++    }
++    return map;
++}
++
++fn decodeByteLevel(map: *const [512]u16, s: []const u8, out: []u8) ?[]const u8 {
++    var len: usize = 0;
++    var i: usize = 0;
++    while (i < s.len) {
++        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
++        if (i + n > s.len) return null;
++        const cp = std.unicode.utf8Decode(s[i .. i + n]) catch return null;
++        if (cp >= map.len) return null;
++        const v = map[cp];
++        if (v == 0xFFFF or len >= out.len) return null;
++        out[len] = @intCast(v);
++        len += 1;
++        i += n;
++    }
++    return out[0..len];
++}
++
++fn sanitizeUtf8(raw: []const u8, out: []u8) []const u8 {
++    var len: usize = 0;
++    var i: usize = 0;
++    while (i < raw.len) {
++        const n = std.unicode.utf8ByteSequenceLength(raw[i]) catch {
++            i += 1;
++            continue;
++        };
++        if (i + n > raw.len) {
++            i += 1;
++            continue;
++        }
++        _ = std.unicode.utf8Decode(raw[i .. i + n]) catch {
++            i += 1;
++            continue;
++        };
++        if (len + n > out.len) break;
++        @memcpy(out[len .. len + n], raw[i .. i + n]);
++        len += n;
++        i += n;
++    }
++    return out[0..len];
++}
++
++fn endsWithThai(raw: []const u8) bool {
++    return raw.len >= 3 and raw[raw.len - 3] == 0xE0 and
++        (raw[raw.len - 2] == 0xB8 or raw[raw.len - 2] == 0xB9) and
++        raw[raw.len - 1] >= 0x80 and raw[raw.len - 1] <= 0xBF;
++}
++
++fn isThaiCp(cp: u21) bool {
++    return cp >= 0x0E00 and cp <= 0x0E7F;
++}
++
++fn isNonAsciiLatinCp(cp: u21) bool {
++    return (cp >= 0x00C0 and cp <= 0x024F) or (cp >= 0x1E00 and cp <= 0x1EFF);
++}
++
++fn isForeignScriptCp(cp: u21) bool {
++    return (cp >= 0x3000 and cp <= 0x30FF) or
++        (cp >= 0x3400 and cp <= 0x4DBF) or
++        (cp >= 0x4E00 and cp <= 0x9FFF) or
++        (cp >= 0xF900 and cp <= 0xFAFF) or
++        (cp >= 0xAC00 and cp <= 0xD7AF) or
++        (cp >= 0x0400 and cp <= 0x04FF);
++}
++
++fn isBridgeCp(cp: u21) bool {
++    return switch (cp) {
++        ' ', '\t', '\r', '\n', '-', '"', '\'', '(', '[', '{', ':', ';', ',', '.', '_', '/', ')',
++        0x2014, 0x2013, 0x201C, 0x201D, 0x2018, 0x2019,
++        => true,
++        else => false,
++    };
++}
++
++fn isHardBridgeCp(cp: u21) bool {
++    return cp == '\t' or cp == 0x2014 or cp == 0x2013;
++}
++
++fn isPunctPrefixCp(cp: u21) bool {
++    return switch (cp) {
++        '\t', '-', '"', '\'', '(', '[', '.', '_', ',', ':', ';', '/', ')', ']',
++        0x2014, 0x2013, 0x201C, 0x201D, 0x2018, 0x2019,
++        => true,
++        else => false,
++    };
++}
++
++fn isStripCp(cp: u21) bool {
++    return switch (cp) {
++        ' ', '\t', '\r', '\n', '-', '"', '\'', '(', '[', '{', ':', ';', ',', '.',
++        0x2014, 0x2013, 0x201C, 0x201D, 0x2018, 0x2019,
++        => true,
++        else => false,
++    };
++}
++
++fn stripText(t: []const u8) []const u8 {
++    var start: usize = 0;
++    while (start < t.len) {
++        const n = std.unicode.utf8ByteSequenceLength(t[start]) catch break;
++        if (start + n > t.len) break;
++        const cp = std.unicode.utf8Decode(t[start .. start + n]) catch break;
++        if (!isStripCp(cp)) break;
++        start += n;
++    }
++    var end: usize = t.len;
++    while (end > start) {
++        var prev = end - 1;
++        while (prev > start and (t[prev] & 0xC0) == 0x80) prev -= 1;
++        const cp = std.unicode.utf8Decode(t[prev..end]) catch break;
++        if (!isStripCp(cp)) break;
++        end = prev;
++    }
++    return t[start..end];
++}
++
++fn asciiLowerSlice(src: []const u8, dst: []u8) []const u8 {
++    const n = @min(src.len, dst.len);
++    for (0..n) |i| dst[i] = std.ascii.toLower(src[i]);
++    return dst[0..n];
++}
++
++fn isThirdLangWord(s_lower: []const u8) bool {
++    if (s_lower.len == 0 or s_lower.len > 16) return false;
++    for (third_lang_words) |w| {
++        if (std.mem.eql(u8, s_lower, w)) return true;
++    }
++    return false;
++}
++
++fn containsAnyKeyword(text_lower: []const u8, keywords: []const []const u8) bool {
++    for (keywords) |kw| {
++        if (std.mem.indexOf(u8, text_lower, kw) != null) return true;
++    }
++    return false;
++}
++
++pub const ThaiGuard = struct {
++    gpa: std.mem.Allocator,
++    vocab: usize,
++    flags: []u8,
++    tok_bytes: []u8,
++    tok_off: []u32,
++    im_start: u32 = 248045,
++    im_end: u32 = 248046,
++    user_tok: u32 = 846,
++    nl_tok: u32 = 198,
++    tool_call_start: u32 = 248058,
++    tool_call_end: u32 = 248059,
++    think_end: u32 = 248069,
++    first_added: u32 = 248044,
++
++    pub const Loaded = struct {
++        guard: ThaiGuard,
++        tables: []f32,
++        counts: [num_tables]usize,
++    };
++
++    pub fn deinit(tg: *ThaiGuard) void {
++        tg.gpa.free(tg.flags);
++        tg.gpa.free(tg.tok_bytes);
++        tg.gpa.free(tg.tok_off);
++        tg.* = undefined;
++    }
++
++    pub fn load(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, vocab_size: usize) !Loaded {
++        const root_path = try std.fs.path.join(gpa, &.{ dir, "tokenizer.json" });
++        defer gpa.free(root_path);
++        const raw_json = std.Io.Dir.cwd().readFileAlloc(io, root_path, gpa, .limited(64 << 20)) catch blk: {
++            const sub_path = try std.fs.path.join(gpa, &.{ dir, "tokenizer", "tokenizer.json" });
++            defer gpa.free(sub_path);
++            break :blk try std.Io.Dir.cwd().readFileAlloc(io, sub_path, gpa, .limited(64 << 20));
++        };
++        defer gpa.free(raw_json);
++        return loadFromJson(gpa, raw_json, vocab_size, penaltiesFromEnv());
++    }
++
++    pub fn loadFromJson(gpa: std.mem.Allocator, raw_json: []const u8, vocab_size: usize, pen: Penalties) !Loaded {
++        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{});
++        defer parsed.deinit();
++        if (parsed.value != .object) return error.InvalidTokenizerJson;
++        const root = parsed.value.object;
++        const model_val = root.get("model") orelse return error.InvalidTokenizerJson;
++        if (model_val != .object) return error.InvalidTokenizerJson;
++        const vocab_val = model_val.object.get("vocab") orelse return error.InvalidTokenizerJson;
++        if (vocab_val != .object) return error.InvalidTokenizerJson;
++
++        var tg: ThaiGuard = .{
++            .gpa = gpa,
++            .vocab = vocab_size,
++            .flags = try gpa.alloc(u8, vocab_size),
++            .tok_bytes = &.{},
++            .tok_off = try gpa.alloc(u32, vocab_size + 1),
++        };
++        errdefer {
++            gpa.free(tg.flags);
++            if (tg.tok_bytes.len > 0) gpa.free(tg.tok_bytes);
++            gpa.free(tg.tok_off);
++        }
++        @memset(tg.flags, 0);
++        @memset(tg.tok_off, 0);
++
++        if (root.get("added_tokens")) |at| {
++            if (at == .array) {
++                var min_added: u32 = std.math.maxInt(u32);
++                for (at.array.items) |item| {
++                    if (item != .object) continue;
++                    const id_v = item.object.get("id") orelse continue;
++                    const content_v = item.object.get("content") orelse continue;
++                    if (id_v != .integer or content_v != .string) continue;
++                    if (id_v.integer < 0 or id_v.integer >= vocab_size) continue;
++                    const id: u32 = @intCast(id_v.integer);
++                    if (id < min_added) min_added = id;
++                    const c = content_v.string;
++                    if (std.mem.eql(u8, c, "<|im_start|>")) tg.im_start = id;
++                    if (std.mem.eql(u8, c, "<|im_end|>")) tg.im_end = id;
++                    if (std.mem.eql(u8, c, "<tool_call>")) tg.tool_call_start = id;
++                    if (std.mem.eql(u8, c, "</tool_call>")) tg.tool_call_end = id;
++                    if (std.mem.eql(u8, c, "</think>")) tg.think_end = id;
++                }
++                if (min_added != std.math.maxInt(u32)) tg.first_added = min_added;
++            }
++        }
++        if (vocab_val.object.get("user")) |u| if (u == .integer and u.integer >= 0 and u.integer < vocab_size) {
++            tg.user_tok = @intCast(u.integer);
++        };
++        if (vocab_val.object.get("\xc4\x8a")) |nl| if (nl == .integer and nl.integer >= 0 and nl.integer < vocab_size) {
++            tg.nl_tok = @intCast(nl.integer);
++        };
++
++        const tables = try gpa.alloc(f32, num_tables * vocab_size);
++        errdefer gpa.free(tables);
++        @memset(tables, 0.0);
++
++        const tok_lens = try gpa.alloc(u16, vocab_size);
++        defer gpa.free(tok_lens);
++        @memset(tok_lens, 0);
++
++        const bmap = buildByteDecoder();
++        var raw_buf: [512]u8 = undefined;
++        var clean_buf: [512]u8 = undefined;
++        var lower_buf: [512]u8 = undefined;
++        var counts: [num_tables]usize = @splat(0);
++        const cap_id = @min(vocab_size, @as(usize, tg.first_added));
++
++        var total_bytes: usize = 0;
++        var it1 = vocab_val.object.iterator();
++        while (it1.next()) |entry| {
++            if (entry.value_ptr.* != .integer) continue;
++            const iv = entry.value_ptr.*.integer;
++            if (iv < 0 or iv >= cap_id) continue;
++            const id: usize = @intCast(iv);
++            const raw = decodeByteLevel(&bmap, entry.key_ptr.*, &raw_buf) orelse continue;
++            const t = sanitizeUtf8(raw, &clean_buf);
++            tok_lens[id] = @intCast(@min(t.len, 255));
++            total_bytes += tok_lens[id];
++
++            var f: u8 = 0;
++            if (endsWithThai(raw)) f |= flag_ends_thai;
++            var has_thai = false;
++            var has_latin = false;
++            var has_non_ascii_latin = false;
++            var has_foreign = false;
++            var all_bridge = (t.len > 0);
++            var any_hard_bridge = false;
++
++            var first_cp: ?u21 = null;
++            var second_cp: ?u21 = null;
++            var idx: usize = 0;
++            while (idx < t.len) {
++                const n = std.unicode.utf8ByteSequenceLength(t[idx]) catch break;
++                if (idx + n > t.len) break;
++                const cp = std.unicode.utf8Decode(t[idx .. idx + n]) catch break;
++                if (first_cp == null) first_cp = cp else if (second_cp == null) second_cp = cp;
++                if (isThaiCp(cp)) has_thai = true;
++                if (cp < 128 and std.ascii.isAlphabetic(@intCast(cp))) has_latin = true;
++                if (isNonAsciiLatinCp(cp)) has_non_ascii_latin = true;
++                if (isForeignScriptCp(cp)) has_foreign = true;
++                if (!isBridgeCp(cp)) all_bridge = false;
++                if (isHardBridgeCp(cp)) any_hard_bridge = true;
++                idx += n;
++            }
++            if (has_thai) f |= flag_has_thai;
++            if (all_bridge) f |= flag_is_bridge;
++            if (all_bridge and any_hard_bridge) f |= flag_is_hard_bridge;
++            if (has_latin) f |= flag_has_latin;
++
++            const t_lower = asciiLowerSlice(t, &lower_buf);
++            if (containsAnyKeyword(t_lower, &exempt_code_keywords)) f |= flag_exempt_code;
++            if (has_foreign or containsAnyKeyword(t_lower, &exempt_script_keywords)) f |= flag_exempt_script;
++            tg.flags[id] = f;
++
++            const stripped = stripText(t);
++            const sl = asciiLowerSlice(stripped, &lower_buf);
++            const is_third = isThirdLangWord(sl);
++
++            // Table 0 (glued) & Table 2 (bare_after_br)
++            if (raw.len >= 1 and raw[0] < 128 and std.ascii.isAlphabetic(raw[0])) {
++                tables[0 * vocab_size + id] = -pen.glued;
++                counts[0] += 1;
++                tables[2 * vocab_size + id] = -(if (std.ascii.isLower(raw[0])) pen.low else pen.cap);
++                counts[2] += 1;
++            } else if (first_cp != null and first_cp.? == '_' and second_cp != null and second_cp.? < 128 and std.ascii.isAlphabetic(@intCast(second_cp.?))) {
++                tables[0 * vocab_size + id] = -pen.punct;
++                counts[0] += 1;
++            }
++
++            // Table 1 (spaced_strict): Rule 2 (foreign_script is handled in Table 5 so there is no double penalty)
++            var pen2: f32 = 0.0;
++            if (raw.len >= 2 and raw[0] == ' ' and raw[1] < 128 and std.ascii.isAlphabetic(raw[1])) {
++                pen2 = -(if (std.ascii.isLower(raw[1])) pen.low else pen.cap);
++            } else if (first_cp != null and second_cp != null and isPunctPrefixCp(first_cp.?) and second_cp.? < 128 and std.ascii.isAlphabetic(@intCast(second_cp.?))) {
++                pen2 = -pen.punct;
++            } else if (has_non_ascii_latin) {
++                pen2 = -pen.foreign;
++            }
++            if (is_third) pen2 = @min(pen2, -pen.third);
++            if (pen2 != 0.0) {
++                tables[1 * vocab_size + id] = pen2;
++                counts[1] += 1;
++            }
++
++            // Table 3 (third_lang): Rule 3 (tech_thai, English-tech-safe)
++            var pen3: f32 = 0.0;
++            if (is_third) {
++                pen3 = -pen.third;
++            } else if (first_cp != null and second_cp != null and isHardBridgeCp(first_cp.?) and second_cp.? < 128 and std.ascii.isAlphabetic(@intCast(second_cp.?))) {
++                pen3 = -pen.punct;
++            } else if (has_non_ascii_latin) {
++                pen3 = -pen.foreign;
++            }
++            if (pen3 != 0.0) {
++                tables[3 * vocab_size + id] = pen3;
++                counts[3] += 1;
++            }
++
++            // Table 4 (first_tok): Rule 2B (first non-bridge answer token in strict Thai)
++            if (!has_thai and !all_bridge and (has_latin or has_non_ascii_latin)) {
++                tables[4 * vocab_size + id] = -pen.first;
++                counts[4] += 1;
++            }
++
++            // Table 5 (foreign_script): Rule 4 (CJK / Kana / Hangul / Cyrillic guard across strict, tech, and code Thai)
++            if (has_foreign) {
++                tables[5 * vocab_size + id] = -pen.foreign;
++                counts[5] += 1;
++            }
++        }
++
++        tg.tok_bytes = try gpa.alloc(u8, total_bytes);
++        var cur_off: u32 = 0;
++        for (0..vocab_size) |i| {
++            tg.tok_off[i] = cur_off;
++            cur_off += tok_lens[i];
++        }
++        tg.tok_off[vocab_size] = cur_off;
++
++        var it2 = vocab_val.object.iterator();
++        while (it2.next()) |entry| {
++            if (entry.value_ptr.* != .integer) continue;
++            const iv = entry.value_ptr.*.integer;
++            if (iv < 0 or iv >= cap_id) continue;
++            const id: usize = @intCast(iv);
++            const expected_len = tg.tok_off[id + 1] - tg.tok_off[id];
++            if (expected_len == 0) continue;
++            const raw = decodeByteLevel(&bmap, entry.key_ptr.*, &raw_buf) orelse continue;
++            const t = sanitizeUtf8(raw, &clean_buf);
++            @memcpy(tg.tok_bytes[tg.tok_off[id]..][0..expected_len], t[0..expected_len]);
++        }
++
++        return .{ .guard = tg, .tables = tables, .counts = counts };
++    }
++
++    fn extractLastUserSpan(tg: *const ThaiGuard, toks: []const u32) []const u32 {
++        var last_start: ?usize = null;
++        if (toks.len >= 2) {
++            for (0..toks.len - 1) |i| {
++                if (toks[i] == tg.im_start and toks[i + 1] == tg.user_tok) last_start = i;
++            }
++        }
++        const s0 = last_start orelse return toks;
++        var body_start = s0 + 2;
++        if (body_start < toks.len and toks[body_start] == tg.nl_tok) body_start += 1;
++        var body_end = toks.len;
++        for (body_start..toks.len) |i| {
++            if (toks[i] == tg.im_end) {
++                body_end = i;
++                break;
++            }
++        }
++        return toks[body_start..body_end];
++    }
++
++    pub fn initStream(tg: *const ThaiGuard, prompt: []const u32) StreamState {
++        var st: StreamState = .{};
++        if (prompt.len == 0) return st;
++        const win_start = if (prompt.len > 4096) prompt.len - 4096 else 0;
++        const slice = prompt[win_start..];
++        const user_toks = tg.extractLastUserSpan(slice);
++
++        var n_thai: usize = 0;
++        var n_latin: usize = 0;
++        var has_exempt_code = false;
++        var has_exempt_script = false;
++
++        var text_buf: [8192]u8 = undefined;
++        var text_len: usize = 0;
++        for (user_toks) |tid| {
++            if (tid < tg.vocab) {
++                const f = tg.flags[tid];
++                if ((f & flag_has_thai) != 0) n_thai += 1;
++                if ((f & flag_has_latin) != 0) n_latin += 1;
++                if ((f & flag_exempt_code) != 0) has_exempt_code = true;
++                if ((f & flag_exempt_script) != 0) has_exempt_script = true;
++
++                const s_off = tg.tok_off[tid];
++                const e_off = tg.tok_off[tid + 1];
++                const tlen = e_off - s_off;
++                if (tlen > 0) {
++                    if (text_len + tlen > text_buf.len) {
++                        const lower_text = text_buf[0..text_len];
++                        if (!has_exempt_code and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code = true;
++                        if (!has_exempt_script and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script = true;
++                        const keep: usize = @min(text_len, 64);
++                        std.mem.copyForwards(u8, text_buf[0..keep], text_buf[text_len - keep .. text_len]);
++                        text_len = keep;
++                    }
++                    if (text_len + tlen <= text_buf.len) {
++                        const piece = tg.tok_bytes[s_off..e_off];
++                        for (piece) |ch| {
++                            text_buf[text_len] = std.ascii.toLower(ch);
++                            text_len += 1;
++                        }
++                    }
++                }
++            }
++        }
++        if (text_len > 0) {
++            const lower_text = text_buf[0..text_len];
++            if (!has_exempt_code and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code = true;
++            if (!has_exempt_script and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script = true;
++        }
++
++        if (n_thai > 0 and !has_exempt_script) {
++            st.foreign_guard = true;
++            if (!has_exempt_code) {
++                if (n_latin == 0) {
++                    st.strict_thai = true;
++                } else if (n_thai > n_latin) {
++                    st.tech_thai = true;
++                }
++            }
++        }
++
++        const tail_start = if (slice.len > 8) slice.len - 8 else 0;
++        for (slice[tail_start..]) |tid| {
++            if (tid == tg.think_end) {
++                st.answer = true;
++                break;
++            }
++        }
++        return st;
++    }
++
++    pub fn step(tg: *const ThaiGuard, st: *StreamState, prev_tok: u32) u8 {
++        if (prev_tok == tg.think_end) st.answer = true;
++        if (prev_tok == tg.tool_call_start) st.in_tool = true;
++        if (prev_tok == tg.tool_call_end) st.in_tool = false;
++
++        const f: u8 = if (prev_tok < tg.vocab) tg.flags[prev_tok] else 0;
++        const is_et = (f & flag_ends_thai) != 0;
++        const is_br = (f & flag_is_bridge) != 0;
++        const is_hbr = (f & flag_is_hard_bridge) != 0;
++        const prev_thai = st.in_thai;
++        const after_br = is_br and prev_thai;
++        const thai_ctx = is_et or after_br;
++
++        st.in_thai = if (is_et) true else if (is_br) prev_thai else false;
++
++        const is_content_tok = !is_br and prev_tok != tg.think_end and prev_tok != tg.im_start and prev_tok != tg.im_end;
++        const first_pos = st.answer and st.strict_thai and !st.seen_content and (is_br or prev_tok == tg.think_end);
++        if (st.answer and is_content_tok) st.seen_content = true;
++
++        if (st.in_tool) return 0;
++
++        var mask: u8 = 0;
++        if (is_et) mask |= mask_glued;
++        if (st.answer and st.strict_thai and thai_ctx) mask |= mask_spaced_strict;
++        if (st.answer and ((st.strict_thai and after_br) or (st.tech_thai and is_hbr and prev_thai))) mask |= mask_bare_after_br;
++        if (st.answer and st.tech_thai and thai_ctx) mask |= mask_third_lang;
++        if (first_pos) mask |= mask_first_tok;
++        if (st.foreign_guard) mask |= mask_foreign_script;
++        return mask;
++    }
++};
++
++test "thai_guard: byte decoder, tables, mode classification and state transitions" {
++    const t = std.testing;
++    const a = t.allocator;
++    const mini =
++        \\{"model":{"type":"BPE","vocab":{
++        \\"user":1,"Ċ":2,
++        \\"à¸Ļà¸³":3,"à¸Ĺà¸²à¸ĩ":4,"à¹Ģà¸¥à¹Īà¸²à¹Ģà¸£à¸·à¹Īà¸Ńà¸ĩ":5,
++        \\"à¸Ńà¸ĺà¸´à¸ļà¸²à¸¢":6,"à¸łà¸²à¸©à¸²":7,"à¸Īà¸µà¸Ļ":8,"à¹Ĥà¸Ħà¹īà¸Ķ":9,
++        \\"bery":10,"Ġhealed":11,"Ġenquanto":12,"ĠOAuth":13,"ĠThe":14,"ĠCUDA":15,
++        \\"âĢĶ":16,"even":17,"ä¸²":18,"è¿Ľç¨ĭ":19,"Ġxanh":20
++        \\}},"added_tokens":[
++        \\{"id":25,"content":"<|im_start|>"},
++        \\{"id":26,"content":"<|im_end|>"},
++        \\{"id":27,"content":"<tool_call>"},
++        \\{"id":28,"content":"</tool_call>"},
++        \\{"id":29,"content":"</think>"}
++        \\]}
++    ;
++    var loaded = try ThaiGuard.loadFromJson(a, mini, 32, .{});
++    defer loaded.guard.deinit();
++    defer a.free(loaded.tables);
++    const tg = &loaded.guard;
++    const V = tg.vocab;
++
++    try t.expectEqual(@as(f32, -12.0), loaded.tables[0 * V + 10]); // bery glued
++    try t.expectEqual(@as(f32, -4.5), loaded.tables[1 * V + 11]); // " healed" spaced_strict
++    try t.expectEqual(@as(f32, -10.0), loaded.tables[1 * V + 12]); // " enquanto" third_lang in strict
++    try t.expectEqual(@as(f32, -10.0), loaded.tables[3 * V + 12]); // " enquanto" in tech
++    try t.expectEqual(@as(f32, 0.0), loaded.tables[3 * V + 13]); // " OAuth" untouched in tech
++    try t.expectEqual(@as(f32, -10.0), loaded.tables[5 * V + 18]); // "串" foreign_script
++    try t.expectEqual(@as(f32, -10.0), loaded.tables[5 * V + 19]); // "进程" foreign_script
++    try t.expectEqual(@as(f32, 0.0), loaded.tables[5 * V + 3]); // "นำ" untouched
++
++    // 1. strict_thai prompt
++    var s_strict = tg.initStream(&.{ 25, 1, 2, 5, 26, 29, 2 });
++    try t.expect(s_strict.strict_thai and !s_strict.tech_thai and s_strict.foreign_guard and s_strict.answer);
++    const m0 = tg.step(&s_strict, 2);
++    try t.expect((m0 & mask_first_tok) != 0 and (m0 & mask_foreign_script) != 0);
++    const m1 = tg.step(&s_strict, 3);
++    try t.expect((m1 & mask_glued) != 0 and (m1 & mask_spaced_strict) != 0 and (m1 & mask_foreign_script) != 0);
++    const m2 = tg.step(&s_strict, 16);
++    try t.expect((m2 & mask_bare_after_br) != 0 and (m2 & mask_spaced_strict) != 0);
++    try t.expectEqual(@as(u8, 0), tg.step(&s_strict, 27));
++    try t.expectEqual(@as(u8, 0), tg.step(&s_strict, 3));
++    const m_after_tc = tg.step(&s_strict, 28);
++    try t.expect((m_after_tc & mask_foreign_script) != 0);
++
++    // 2. code_th prompt ("อธิบาย โค้ด CUDA"): foreign_guard ON, strict/tech OFF
++    var s_code = tg.initStream(&.{ 25, 1, 2, 6, 9, 15, 26 });
++    try t.expect(!s_code.strict_thai and !s_code.tech_thai and s_code.foreign_guard and !s_code.answer);
++    const mc = tg.step(&s_code, 3);
++    try t.expect((mc & mask_foreign_script) != 0 and (mc & mask_glued) != 0 and (mc & mask_spaced_strict) == 0);
++
++    // 3. bi_zh prompt ("อธิบาย ภาษา จีน"): foreign_guard OFF
++    const s_zh = tg.initStream(&.{ 25, 1, 2, 6, 7, 8, 26, 29 });
++    try t.expect(!s_zh.strict_thai and !s_zh.tech_thai and !s_zh.foreign_guard);
++}

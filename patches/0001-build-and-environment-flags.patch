@@ -1,0 +1,129 @@
+# Build wiring and Qwen4 EXL3/SM86 environment flags
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Registers SM86 Qwen4 CUDA engine units in Zig build and adds/validates TF_QWEN4_* and TF_THAI_GUARD environment variables.
+# Files (3): zig/build/cuda_engines.zig, zig/src/platform/environment.zig, zig/src/platform/environment_qwen4_exl3_valid.zig
+
+diff --git a/zig/build/cuda_engines.zig b/zig/build/cuda_engines.zig
+index f53d854a..e976bae8 100644
+--- a/zig/build/cuda_engines.zig
++++ b/zig/build/cuda_engines.zig
+@@ -115,6 +115,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+         },
+     });
+     mod.addImport("qwen4", @import("qwen4.zig").module(b, target, optimize, core));
++    mod.addImport("qwen_vision", qwen_vision);
+     // MOSS-Image's picture host: the family module (denoiser, encoder, decoder, noise, schedule, PNG) and tokenizer
+     mod.addImport("moss_image", b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/cuda.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core } } }));
+     mod.addImport("tokenizer", core.import_table.get("tokenizer").?);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index ef45b715..fc253a83 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -179,9 +179,37 @@ const stock_rules = [_]Rule{
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "whole prompt rows a chunk, 1 through 1024 (checked when a Drama 3 checkpoint opens)" },
+     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "kept reference states, 0 (off) through 16 (checked when a Drama 3 checkpoint opens)" },
+     .{ .name = "TF_QWEN4_CUDA_EXL3", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 admits Qwen4 EXL3 checkpoints on native CUDA using BF16 activations and KV)" },
++    .{ .name = "TF_QWEN4_EXL3_GPUS", .scope = .cuda, .kind = .path, .forms = "comma-separated CUDA GPU ordinals for Qwen4 EXL3 expert parallel, e.g. 0,1 or 0,1,2,3" },
++    .{ .name = "TF_QWEN4_EXL3_SPLIT", .scope = .cuda, .kind = .path, .forms = "comma-separated expert counts per GPU summing to total experts, e.g. 96,160 or 48,70,69,69" },
++    .{ .name = "TF_QWEN4_EXL3_HEAD_SHARD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when world > 1; shards lm_head columns across EP GPUs)" },
++    .{ .name = "TF_QWEN4_EXL3_DSK", .scope = .cuda, .kind = .u32, .forms = "1 (default) or 2 (split-K=2 for EXL3 down_proj on sm86)" },
++    .{ .name = "TF_QWEN4_EXL3_ITEMS", .scope = .cuda, .kind = .u32, .forms = "0 (off), 1 (default: item-plan routing for rows > 16), or 2 (always item-plan)" },
++    .{ .name = "TF_QWEN4_EXL3_WIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; uses 32-member wide mul1 kernel for rows >= 128 when items enabled)" },
++    .{ .name = "TF_QWEN4_ROLLBACK", .scope = .cuda, .kind = .u32, .forms = "1..16 (default 5 for EXL3; GDN rollback frames decoupled from prefill window)" },
++    .{ .name = "TF_QWEN4_WINDOW", .scope = .cuda, .kind = .u32, .forms = "4..1024 (default 16; prefill window step per stream)" },
++    .{ .name = "TF_QWEN4_EXL3_DENSE_W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; de-trellis 8-bit EXL3 dense layers in-place to W8A16 INT8 on load)" },
++    .{ .name = "TF_QWEN4_P2P_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when world > 1; allocate stream KV caches across P2P GPUs)" },
++    .{ .name = "TF_QWEN4_TP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 when 2 or 4 GPUs support TP; shard dense/GDN/QSA across GPUs)" },
++    .{ .name = "TF_QWEN4_TP_HC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables TP HC all-reduce during small-batch decode)" },
++    .{ .name = "TF_QWEN4_LOCAL_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 for 4-GPU quantized KV; replicate KV across GPUs to avoid P2P reads)" },
++    .{ .name = "TF_QWEN4_CUDA_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; capture & replay multi-GPU CUDA graphs for decode)" },
++    .{ .name = "TF_QWEN4_GRAPH_SPLIT", .scope = .cuda, .kind = .u32, .forms = "0 (single graph) or layers per sub-graph (default 5)" },
++    .{ .name = "TF_QWEN4_MTP_ADAPTIVE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables cost-calibrated adaptive MTP depth 1..3 for lone and uniform-batch shared rounds)" },
++    .{ .name = "TF_QWEN4_KV_DTYPE", .scope = .cuda, .kind = .word, .ignore_case = true, .words = &.{ "bf16", "fp8", "nvfp4", "fp4" }, .forms = "bf16, fp8, or nvfp4 (default bf16; QSA KV cache storage precision)" },
++    .{ .name = "TF_QWEN4_MTP_DRAFTS", .scope = .cuda, .kind = .u32, .forms = "1..8 (override Qwen4 CUDA MTP draft depth)" },
++    .{ .name = "TF_QWEN4_MTP_MULTI", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 allows MTP drafting on multi-stream rounds)" },
++    .{ .name = "TF_QWEN4_MTP_ABSORB_TAIL", .scope = .cuda, .kind = .u32, .forms = "0..262144 (default 2048; absorb only the trailing prompt tokens into MTP KV)" },
++    .{ .name = "TF_QWEN4_MTP_DYNAMIC", .scope = .cuda, .kind = .u32, .forms = "0, 1, or 2 (default 1; adapt multi-stream MTP depth by active stream count)" },
++    .{ .name = "TF_QWEN4_EXL3_DIRECT_PARTIAL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; write peer MoE partial float4 directly to GPU 0 over P2P)" },
++    .{ .name = "TF_QWEN4_P2P_DMA", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; use cuMemcpyDtoDAsync DMA for multi-row P2P broadcast/push inside CUDA graphs)" },
++    .{ .name = "TF_QWEN4_HC_W8", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; quantize BF16/F16 HyperConnection down/up weights in-place to W8A16 INT8)" },
++    .{ .name = "TF_QWEN4_EXL3_PROMPT", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; use Tensor Core EXL3 prompt kernels for mul1 routed experts at rows >= 32)" },
++    .{ .name = "TF_QWEN4_GDN_WY", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; use chunked WY TF32 Tensor Core prefill for GDN at rows >= 32)" },
++    .{ .name = "TF_QWEN4_QSA_Q4_SPARSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; use 4-row sparse Tensor Core QSA prefill for ratio-4 NVFP4/FP8)" },
++    .{ .name = "TF_QWEN4_REPL_PREFILL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; enable replicated HC and parallel AllReduce during prefill)" },
++    .{ .name = "TF_QWEN4_QSA_SCORES_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; use BF16 Tensor Core tiled QSA indexer scoring at rows >= 16)" },
+     .{ .name = "TF_QWEN4_EXPERT_BLOCKS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0, also when blank: Qwen4's batched TFP6 expert kernels and one-thread router; 1 runs the expert blocks before M5 and the one-threadgroup router)" },
+     .{ .name = "TF_QWEN4_EXPERT_BLOCKS_CHECK", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0; with TF_QWEN4_EXPERT_BLOCKS=1, 1 runs both Qwen4 TFP6 expert paths and logs the words that differ)" },
+-    .{ .name = "TF_QWEN4_PROFILE", .scope = .metal, .kind = .u64, .forms = "a whole decode-token count (default 0, off; 1 reports every 64 tokens)" },
+     .{ .name = "TF_QWEN4_PROFILE", .scope = .metal, .also = .cuda, .kind = .u64, .forms = "a whole decode-token count (default 0, off; 1 reports every 64 tokens)" },
+     .{ .name = "TF_PLE_READAHEAD", .scope = .metal, .also = .cuda, .kind = .flag, .forms = "0 or 1 (0 stops advising Qwen4 PLE rows' pages ahead of the reads; default 1)" },
+     .{ .name = "TF_Q27_COPY_ROWS", .scope = .metal, .kind = .u32, .forms = "a whole number from 0 to 4294967295 (0 disables copied rows)" },
+diff --git a/zig/src/platform/environment_qwen4_exl3_valid.zig b/zig/src/platform/environment_qwen4_exl3_valid.zig
+index f6e541b0..781d0767 100644
+--- a/zig/src/platform/environment_qwen4_exl3_valid.zig
++++ b/zig/src/platform/environment_qwen4_exl3_valid.zig
+@@ -1,7 +1,58 @@
+ //! Valid parse cases for Qwen4 EXL3 environment settings.
+-pub fn cases(comptime Case: type) [2]Case {
+-    return .{
++pub fn cases(comptime Case: type) []const Case {
++    return &.{
+         .{ .name = "TF_QWEN4_CUDA_EXL3", .raw = "0", .n = 0 },
+         .{ .name = "TF_QWEN4_CUDA_EXL3", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_EXL3_GPUS", .raw = "0,1,2,3", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_SPLIT", .raw = "48,70,69,69", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_HEAD_SHARD", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_HEAD_SHARD", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_EXL3_DSK", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_EXL3_DSK", .raw = "2", .n = 2 },
++        .{ .name = "TF_QWEN4_EXL3_ITEMS", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_ITEMS", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_EXL3_ITEMS", .raw = "2", .n = 2 },
++        .{ .name = "TF_QWEN4_EXL3_WIDE", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_WIDE", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_ROLLBACK", .raw = "5", .n = 5 },
++        .{ .name = "TF_QWEN4_WINDOW", .raw = "16", .n = 16 },
++        .{ .name = "TF_QWEN4_WINDOW", .raw = "256", .n = 256 },
++        .{ .name = "TF_QWEN4_EXL3_DENSE_W8", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_DENSE_W8", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_P2P_KV", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_P2P_KV", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_TP", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_TP", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_TP_HC", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_TP_HC", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_LOCAL_KV", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_LOCAL_KV", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_CUDA_GRAPH", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_CUDA_GRAPH", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_GRAPH_SPLIT", .raw = "5", .n = 5 },
++        .{ .name = "TF_QWEN4_MTP_ADAPTIVE", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_KV_DTYPE", .raw = "bf16", .n = 0 },
++        .{ .name = "TF_QWEN4_KV_DTYPE", .raw = "fp8", .n = 1 },
++        .{ .name = "TF_QWEN4_KV_DTYPE", .raw = "nvfp4", .n = 2 },
++        .{ .name = "TF_QWEN4_KV_DTYPE", .raw = "fp4", .n = 3 },
++        .{ .name = "TF_QWEN4_MTP_DRAFTS", .raw = "3", .n = 3 },
++        .{ .name = "TF_QWEN4_MTP_MULTI", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_MTP_MULTI", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_MTP_ABSORB_TAIL", .raw = "2048", .n = 2048 },
++        .{ .name = "TF_QWEN4_MTP_DYNAMIC", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_MTP_DYNAMIC", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_MTP_DYNAMIC", .raw = "2", .n = 2 },
++        .{ .name = "TF_QWEN4_EXL3_DIRECT_PARTIAL", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_DIRECT_PARTIAL", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_P2P_DMA", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_P2P_DMA", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_HC_W8", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_HC_W8", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_EXL3_PROMPT", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_EXL3_PROMPT", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_GDN_WY", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_GDN_WY", .raw = "1", .n = 1 },
++        .{ .name = "TF_QWEN4_QSA_Q4_SPARSE", .raw = "0", .n = 0 },
++        .{ .name = "TF_QWEN4_QSA_Q4_SPARSE", .raw = "1", .n = 1 },
+     };
+ }

@@ -1,0 +1,1459 @@
+# Multi-stream Adaptive MTP (k=1..3) drafter and shared draft rounds
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Implements multi-stream Adaptive MTP with median-5 wall-clock depth control, W8A16 MTP drafter, CUDA Graph verify, and resumed-turn shift support.
+# Files (6): zig/src/core/lanes/config.zig, zig/src/core/lanes/drafted.zig, zig/src/core/lanes/engine.zig, zig/src/core/lanes/shared_drafts.zig, zig/src/core/lanes/shared_round.zig, zig/src/families/qwen4/mtp_drafter.zig
+
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index c759030e..eeb7c072 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -139,7 +139,7 @@ pub const Config = struct {
+         const width: u32 = @max(1, @min(@max(m.exact_width, 1), max_rows));
+         if (m.draft_confidence) |floor| if (!(floor >= 0 and floor <= 1)) return error.InvalidDraftConfidence;
+         if (m.head_trees and m.draft_confidence != null) return error.DraftConfidenceNeedsChain;
+-        const max_copy = if (m.copy_drafts) width - 1 else 0;
++        const max_copy = if (m.copy_drafts) @min(width - 1, max_draft) else 0;
+         const first_rows: i64 = if (m.first_copy_rows != 0) m.first_copy_rows else width;
+         const first_copy: u32 = @intCast(@max(1, @min(@as(i64, max_copy), first_rows - 1)));
+         const prior = if (m.draft_prior.len > 0) m.draft_prior else &default_prior;
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index 79227a1e..957ffe60 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -143,7 +143,10 @@ pub const Drafted = struct {
+         m.limit_shared_drafts = (target.limit_shared_drafts or d.limit_shared_drafts) and
+             !m.draft_probabilities and m.draft_confidence == null;
+         if (d.copy_match > 0) m.copy_match = d.copy_match;
+-        if (d.window_costs.len > 0) m.window_costs = d.window_costs;
++        if (d.window_costs.len > 0) {
++            m.window_costs = d.window_costs;
++            if (d.shared_costs.len == 0) m.window_costs_lone = true;
++        }
+         if (d.lane_costs.len > 0) m.lane_costs = d.lane_costs;
+         if (d.shared_costs.len > 0) m.shared_costs = d.shared_costs;
+         return m;
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index b84b669a..451dd8dc 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -57,6 +57,7 @@ pub const Engine = struct {
+     unread: std.ArrayList(Unread) = .empty, // queued draws the log reads at the step's end
+     price_log: ?bool = null, // TF_SHARED_PRICE_LOG, read at the first priced shared round (lanes/price_log.zig)
+     preempt: @import("preempt.zig").State = .{},
++    qwen4_adapt: @import("shared_drafts.zig").AdaptiveShared = .{},
+     pub fn init(gpa: Allocator, cfg: *const Config, backend: be.Backend, clock: be.Clock) Engine {
+         return .{
+             .gpa = gpa,
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 62145009..8a01832c 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -6,6 +6,81 @@ const Engine = @import("engine.zig").Engine;
+ const depth = @import("depth.zig");
+ const ctx = @import("ctx_bucket.zig");
+ 
++pub const AdaptiveShared = struct {
++    const Bucket = struct {
++        ema_ms: [4]f64 = @splat(0.0),
++        obs: [4]u32 = @splat(0),
++        hist: [4][5]f64 = @splat(@splat(0.0)),
++        hist_n: [4]u8 = @splat(0),
++        hist_pos: [4]u8 = @splat(0),
++        last_k: u8 = 1,
++        rounds: u64 = 0,
++    };
++    buckets: [17]Bucket = @splat(.{}),
++
++    fn priorMs(live: usize, k: usize) f64 {
++        const kk = @min(k, 3);
++        const c1 = [4]f64{ 9.5, 12.1, 14.5, 17.4 };
++        const c4 = [4]f64{ 18.0, 22.7, 27.8, 32.5 };
++        const c8 = [4]f64{ 24.0, 32.1, 40.2, 49.3 };
++        if (live <= 1) return c1[kk];
++        if (live <= 4) {
++            const t = @as(f64, @floatFromInt(live - 1)) / 3.0;
++            return c1[kk] + t * (c4[kk] - c1[kk]);
++        }
++        const t = @as(f64, @floatFromInt(live - 4)) / 4.0;
++        return c4[kk] + t * (c8[kk] - c4[kk]);
++    }
++};
++
++fn adaptiveEnabled() bool {
++    if (std.c.getenv("TF_QWEN4_MTP_ADAPTIVE")) |raw| {
++        return raw[0] == '1' and raw[1] == 0;
++    }
++    return false;
++}
++
++pub fn observeUniform(e: *Engine, live: usize, total_rows: u64, bgs: []const i64, ms: f64) void {
++    if (!adaptiveEnabled()) return;
++    if (live < 2 or live > 16 or bgs.len != live) return;
++    if (!std.math.isFinite(ms) or ms <= 1.0) return;
++    const k0 = bgs[0];
++    if (k0 < 0 or k0 > 3) return;
++    for (bgs[1..]) |d| if (d != k0) return;
++    const kk: usize = @intCast(k0);
++    if (total_rows != @as(u64, live) * (kk + 1)) return;
++    const b = &e.qwen4_adapt.buckets[live];
++    b.obs[kk] +|= 1;
++    if (b.obs[kk] <= 1) return;
++    if (b.ema_ms[kk] > 0.0) {
++        if (ms > b.ema_ms[kk] * 1.45) return;
++    } else {
++        if (ms > AdaptiveShared.priorMs(live, kk) * 3.0) return;
++    }
++    const pos: usize = b.hist_pos[kk];
++    b.hist[kk][pos] = ms;
++    b.hist_pos[kk] = @intCast((pos + 1) % 5);
++    b.hist_n[kk] = @min(b.hist_n[kk] + 1, 5);
++    const n: usize = b.hist_n[kk];
++    if (n < 3) return;
++    var tmp: [5]f64 = b.hist[kk];
++    var i: usize = 1;
++    while (i < n) : (i += 1) {
++        const key = tmp[i];
++        var j: usize = i;
++        while (j > 0 and tmp[j - 1] > key) : (j -= 1) {
++            tmp[j] = tmp[j - 1];
++        }
++        tmp[j] = key;
++    }
++    const med = tmp[n / 2];
++    if (b.ema_ms[kk] == 0.0) {
++        b.ema_ms[kk] = med;
++    } else {
++        b.ema_ms[kk] += 0.20 * (med - b.ema_ms[kk]);
++    }
++}
++
+ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: []i64) !void {
+     const a = e.arena.allocator();
+     const fixed = try a.alloc(u32, plans.len);
+@@ -75,6 +150,74 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+             try payReserved(e, l.who, probs, heads, sampled, bucket, out);
+         } else if (e.rule.k.hold_costs.len > 0) try payPass(e, l.who, probs, heads, sampled, out);
+     }
++    if (adaptiveEnabled() and live >= 2 and heads.len > 0) {
++        const max_k: usize = @min(@as(usize, @intCast(e.cfg.most_drafts)), 3);
++        const bi_live: usize = @min(live, 16);
++        const b = &e.qwen4_adapt.buckets[bi_live];
++        b.rounds +|= 1;
++        var neural_cnt: usize = 0;
++        var sum_depth_rounds: u64 = 0;
++        for (heads) |hi| {
++            if (neural[hi]) {
++                neural_cnt += 1;
++                sum_depth_rounds +|= if (plans[hi].stream.depth) |st| st.depth_rounds else 0;
++            }
++        }
++        if (neural_cnt > 0 and max_k >= 1) {
++            const avg_depth_rounds = sum_depth_rounds / neural_cnt;
++            var k_chosen: usize = 1;
++            if (avg_depth_rounds >= 6 and b.ema_ms[1] > 0.0 and max_k > 1) {
++                var exp_tok: [4]f64 = .{
++                    @floatFromInt(live),
++                    @floatFromInt(live),
++                    @floatFromInt(live),
++                    @floatFromInt(live),
++                };
++                for (heads) |hi| {
++                    if (!neural[hi]) continue;
++                    const w = win.who(plans[hi].stream);
++                    var reach: f64 = 1.0;
++                    var j: usize = 0;
++                    while (j < max_k) : (j += 1) {
++                        reach *= try tailRate(&e.rule, w, j);
++                        var kk: usize = j + 1;
++                        while (kk <= max_k) : (kk += 1) exp_tok[kk] += reach;
++                    }
++                }
++                const base_scale: f64 = if (b.ema_ms[1] > 0.0) b.ema_ms[1] / AdaptiveShared.priorMs(live, 1) else 1.0;
++                var est_ms: [4]f64 = @splat(0.0);
++                var tps: [4]f64 = @splat(0.0);
++                var k: usize = 1;
++                var best_k: usize = 1;
++                while (k <= max_k) : (k += 1) {
++                    const raw = if (b.ema_ms[k] > 0.0) b.ema_ms[k] else AdaptiveShared.priorMs(live, k) * base_scale;
++                    est_ms[k] = if (k == 1) raw else @max(raw, est_ms[k - 1] * 1.12);
++                    tps[k] = exp_tok[k] / est_ms[k];
++                    if (tps[k] > tps[best_k]) best_k = k;
++                }
++                const prev_k: usize = @min(@max(@as(usize, b.last_k), 1), max_k);
++                const up_margin: f64 = if (prev_k == 1) 1.03 else 1.01;
++                k_chosen = if (best_k > prev_k)
++                    (if (tps[best_k] >= tps[prev_k] * up_margin) best_k else prev_k)
++                else if (best_k < prev_k)
++                    (if (tps[best_k] >= tps[prev_k] * 1.005) best_k else prev_k)
++                else
++                    best_k;
++                if (k_chosen < max_k and avg_depth_rounds >= 10 and b.obs[k_chosen + 1] <= 1 and tps[k_chosen + 1] >= tps[k_chosen] * 0.99 and (b.rounds % 24) == 0) {
++                    k_chosen += 1;
++                }
++            }
++            b.last_k = @intCast(k_chosen);
++            for (heads, out) |hi, *budget| {
++                if (neural[hi]) {
++                    const room: i64 = @max(@as(i64, 0), plans[hi].stream.draftRoom() - 1);
++                    budget.* = @min(@as(i64, @intCast(k_chosen)), room);
++                } else {
++                    budget.* = 0;
++                }
++            }
++        }
++    }
+ }
+ 
+ // Copy lookups may advance a proposer's backoff; the reservation loop, not this depth cap, asks it once.
+diff --git a/zig/src/core/lanes/shared_round.zig b/zig/src/core/lanes/shared_round.zig
+index 4b128ad8..0bd2d1f3 100644
+--- a/zig/src/core/lanes/shared_round.zig
++++ b/zig/src/core/lanes/shared_round.zig
+@@ -100,7 +100,8 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+         // the drafts budgets priced past each stream's first are no part of the round's overhead
+         var steps: i64 = 0;
+         for (budgets) |d| steps = if (e.cfg.draft_streams and depth.pricedBatched()) @max(steps, d - 1) else steps + @max(0, d - 1);
+-        const ms = e.clock.elapsedMs(.overhead) - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
++        const raw_ms = e.clock.elapsedMs(.overhead);
++        const ms = raw_ms - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
+         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
+         // the log covers both grant paths; only the plain guard's price observes them
+         const head_ms = e.rule.pricedHeadMs(budgets);
+@@ -111,6 +112,7 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
+             try e.rule.observeSharedPriceAt(@intCast(plans.len), round_ctx, total, ms, sampled, head_ms, plain, calibration);
+         }
+         try e.rule.observeOverheadAt(@intCast(plans.len), round_ctx, total, ms, sampled, e.rule.headMs(budgets));
++        if (heads.items.len == plans.len) @import("shared_drafts.zig").observeUniform(e, plans.len, total, budgets, raw_ms);
+     }
+     if (e.backend.round_observer != null) e.backend.observed(paths);
+ }
+diff --git a/zig/src/families/qwen4/mtp_drafter.zig b/zig/src/families/qwen4/mtp_drafter.zig
+index 8207b660..0672c614 100644
+--- a/zig/src/families/qwen4/mtp_drafter.zig
++++ b/zig/src/families/qwen4/mtp_drafter.zig
+@@ -15,10 +15,39 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+     const Scratch = @import("arena.zig").Arena(B);
+     const admission = @import("native_admission.zig");
+     const T = Ops.Tensor;
++    const use_static = (G.kind == .cuda and @hasDecl(G, "gatherPtrsBf16") and @hasDecl(G, "allocPinned") and @hasDecl(G, "MtpExec"));
++    const MtpExec = if (use_static) G.MtpExec else void;
++    const MtpKind = enum(u8) { readout, pass_readout, absorb_ro };
++    const MtpGraphKey = struct {
++        kind: MtpKind,
++        m: u8,
++        total_n: u8,
++        propose: u8,
++        lanes: [16]u8 = @splat(0),
++        lens: [16]u8 = @splat(0),
++        bkts: [16]u16 = @splat(0),
++    };
++    const MtpGraphEntry = struct {
++        valid: bool = false,
++        key: MtpGraphKey = undefined,
++        exec: MtpExec = undefined,
++        last_use: u64 = 0,
++    };
+     return struct {
+         const Self = @This();
+         /// The head's cache of one indexed layer, its last row's output (the next draft's input), rows it skipped.
+-        const Lane = struct { state: State, last: B.Buffer, absorbed: bool = false, held: [max_depth]u32 = undefined, count: u32 = 0, shift: u64 = 0, pend: Pending = .{} };
++        const Lane = struct {
++            state: State,
++            last: B.Buffer,
++            idx: usize = 0,
++            absorbed: bool = false,
++            prefetched_tok0: u32 = 0,
++            has_prefetched_tok0: bool = false,
++            held: [max_depth]u32 = undefined,
++            count: u32 = 0,
++            shift: u64 = 0,
++            pend: Pending = .{},
++        };
+         /// Prompt rows from `at` not yet passed through the head, with the tokens that follow them.
+         const Pending = struct { at: u64 = 0, rows: usize = 0, follow: []u32 = &.{} };
+         pub const max_depth = 15;
+@@ -42,6 +71,35 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+         prompt_passes: u64 = 0, // head passes over prompt rows
+         tap: [1]u32,
+         problem: cfg.Problem = .{},
++
++        // Static / CUDA-graph drafting resources (when use_static == true)
++        static_ok: bool = false,
++        use_mtp_graph: bool = false,
++        adaptive: bool = false,
++        lanes_last_buf: ?B.Buffer = null,
++        ones_buf: ?B.Buffer = null,
++        d_xe: ?B.Buffer = null,
++        d_toks_out: ?B.Buffer = null,
++        d_pos0: ?B.Buffer = null,
++        d_src_ptrs: ?B.Buffer = null,
++        d_src_rows: ?B.Buffer = null,
++        d_dst_rows: ?B.Buffer = null,
++        d_keep_rows: ?B.Buffer = null,
++        d_seq_rows: ?B.Buffer = null,
++        h_xe: []u16 = &.{},
++        h_toks_out: []u32 = &.{},
++        h_pos0: []i32 = &.{},
++        h_src_ptrs: []u64 = &.{},
++        h_src_rows: []i32 = &.{},
++        h_dst_rows: []i32 = &.{},
++        h_keep_rows: []i32 = &.{},
++        raw_emb: []u16 = &.{},
++        mtp_graphs: [64]MtpGraphEntry = @splat(.{}),
++        mtp_graph_tick: u64 = 0,
++        seen_keys: [32]MtpGraphKey = undefined,
++        seen_pos: usize = 0,
++        seen_len: usize = 0,
++
+         /// Loads the head beside an opened engine; `why` names the reason a checkpoint cannot draft.
+         pub fn load(a: std.mem.Allocator, e: *E, adapter: *A, depth: u32, absorb_rows: usize, budget: u64, why: *cfg.Problem) !*Self {
+             if (@import("mtp_config.zig").refusal(&e.c)) |reason| return why.reject(reason);
+@@ -60,6 +118,9 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             if (weight_bytes > budget) return error.Qwen4PathDoesNotFit;
+             d.weights = try Placed.openPart(a, e.backend, &e.reader, &e.c, .mtp, weight_bytes, why);
+             errdefer d.weights.deinitDrained();
++            if (comptime @hasDecl(G, "deTrellisMtp")) {
++                try e.gpu.deTrellisMtp(&d.weights.matrices);
++            }
+             d.head = try Model.mtp(a, &d.weights, why);
+             errdefer d.head.deinit();
+             d.layers = .{d.head.layer};
+@@ -76,21 +137,109 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                 state_budget -= bytes;
+             }
+             errdefer if (d.scratch) |x| e.backend.release(x.buffer);
+-            for (lanes) |*l| {
+-                var state = try State.open(a, e.backend, &d.c, e.o.capacity, rows, state_budget);
++
++            if (comptime use_static) {
++                d.lanes_last_buf = try e.backend.allocate(e.slots.len * e.c.wide() * 2);
++                d.ones_buf = try e.backend.allocate(128 * e.c.streams * 2);
++                d.d_xe = try e.backend.allocate(32 * e.c.hidden * 2);
++                d.d_toks_out = try e.backend.allocate(128 * 4);
++                d.d_pos0 = try e.backend.allocate(128 * 4);
++                d.d_src_ptrs = try e.backend.allocate(32 * 8);
++                d.d_src_rows = try e.backend.allocate(32 * 4);
++                d.d_dst_rows = try e.backend.allocate(32 * 4);
++                d.d_keep_rows = try e.backend.allocate(32 * 4);
++                d.d_seq_rows = try e.backend.allocate(32 * 4);
++                d.h_xe = try e.gpu.allocPinned(u16, 32 * e.c.hidden);
++                d.h_toks_out = try e.gpu.allocPinned(u32, 128);
++                d.h_pos0 = try e.gpu.allocPinned(i32, 128);
++                d.h_src_ptrs = try e.gpu.allocPinned(u64, 32);
++                d.h_src_rows = try e.gpu.allocPinned(i32, 32);
++                d.h_dst_rows = try e.gpu.allocPinned(i32, 32);
++                d.h_keep_rows = try e.gpu.allocPinned(i32, 32);
++                d.raw_emb = try a.alloc(u16, e.c.hidden);
++
++                const ones_host = try a.alloc(u16, 128 * e.c.streams);
++                defer a.free(ones_host);
++                @memset(ones_host, host.bf16(1));
++                try e.backend.write(d.ones_buf.?, 0, std.mem.sliceAsBytes(ones_host));
++
++                var seq_host: [32]i32 = undefined;
++                for (&seq_host, 0..) |*sv, si| sv.* = @intCast(si);
++                try e.backend.write(d.d_seq_rows.?, 0, std.mem.sliceAsBytes(&seq_host));
++                try e.backend.drain();
++
++                e.gpu.setMtpPos0Arr(d.d_pos0.?.ptr);
++                d.static_ok = (e.gpu.gather_ptrs_fn != null and e.gpu.indexed_copy_fn != null);
++                d.use_mtp_graph = d.static_ok and e.gpu.supportsMtpGraph();
++            }
++            d.adaptive = blk_adp: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_MTP_ADAPTIVE")) |raw| {
++                    if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "1")) break :blk_adp true;
++                }
++                break :blk_adp false;
++            };
++            errdefer d.freeStatic();
++
++            const tail_lim = absorbTailLimit();
++            const mtp_cap = if (tail_lim > 0) @min(e.o.capacity, @max(tail_lim + 34816, @as(usize, 36864))) else e.o.capacity;
++            const mtp_p2p_kv = if (@hasDecl(G, "hasP2pKv")) e.gpu.hasP2pKv() else false;
++            const mtp_layout = try @import("state_layout.zig").Layout.of(&d.c, mtp_cap);
++            for (lanes, 0..) |*l, lane_i| {
++                var state = if (mtp_p2p_kv) blk: {
++                    const kv_buf = try e.gpu.allocKv(mtp_layout.kv_bytes);
++                    errdefer e.backend.release(kv_buf);
++                    break :blk try State.openSplit(a, e.backend, &d.c, mtp_layout, rows, kv_buf, state_budget);
++                } else try State.open(a, e.backend, &d.c, mtp_cap, rows, state_budget);
+                 errdefer state.deinitDrained();
+                 const follow = try a.alloc(u32, if (rows > e.o.window) rows else 0);
+                 errdefer a.free(follow);
+-                l.* = .{ .state = state, .last = try e.backend.allocate(e.c.wide() * 2), .pend = .{ .follow = follow } };
++                l.* = .{
++                    .state = state,
++                    .last = if (comptime use_static) d.lanes_last_buf.? else try e.backend.allocate(e.c.wide() * 2),
++                    .idx = lane_i,
++                    .pend = .{ .follow = follow },
++                };
+                 made += 1;
+             }
+             d.lanes = lanes;
+             e.absorb_rows = rows;
+             adapter.mtp_attached = true;
++            if (comptime use_static) {
++                std.log.info("qwen4-mtp-opt: static={} mtp_graph={} adaptive={} slots={d}", .{ d.static_ok, d.use_mtp_graph, d.adaptive, lanes.len });
++            }
+             return d;
+         }
++        fn freeStatic(d: *Self) void {
++            if (comptime use_static) {
++                d.e.gpu.setMtpPos0Arr(0);
++                for (&d.mtp_graphs) |*ge| {
++                    if (ge.valid) {
++                        d.e.gpu.destroyMtpExec(&ge.exec);
++                        ge.valid = false;
++                    }
++                }
++                if (d.raw_emb.len > 0) { d.a.free(d.raw_emb); d.raw_emb = &.{}; }
++                if (d.h_xe.len > 0) { d.e.gpu.freePinned(d.h_xe); d.h_xe = &.{}; }
++                if (d.h_toks_out.len > 0) { d.e.gpu.freePinned(d.h_toks_out); d.h_toks_out = &.{}; }
++                if (d.h_pos0.len > 0) { d.e.gpu.freePinned(d.h_pos0); d.h_pos0 = &.{}; }
++                if (d.h_src_ptrs.len > 0) { d.e.gpu.freePinned(d.h_src_ptrs); d.h_src_ptrs = &.{}; }
++                if (d.h_src_rows.len > 0) { d.e.gpu.freePinned(d.h_src_rows); d.h_src_rows = &.{}; }
++                if (d.h_dst_rows.len > 0) { d.e.gpu.freePinned(d.h_dst_rows); d.h_dst_rows = &.{}; }
++                if (d.h_keep_rows.len > 0) { d.e.gpu.freePinned(d.h_keep_rows); d.h_keep_rows = &.{}; }
++                inline for (.{ "d_seq_rows", "d_keep_rows", "d_dst_rows", "d_src_rows", "d_src_ptrs", "d_pos0", "d_toks_out", "d_xe", "ones_buf", "lanes_last_buf" }) |fld| {
++                    if (@field(d, fld)) |buf| {
++                        d.e.backend.release(buf);
++                        @field(d, fld) = null;
++                    }
++                }
++            }
++        }
++        fn laneLastOffset(d: *const Self, l: *const Lane) usize {
++            return if (comptime use_static) l.idx * d.c.wide() * 2 else 0;
++        }
+         fn dropLane(d: *Self, l: *Lane) void {
+-            d.e.backend.release(l.last);
++            if (comptime !use_static) d.e.backend.release(l.last);
+             d.a.free(l.pend.follow);
+             l.state.deinitDrained();
+         }
+@@ -109,6 +258,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+         /// The owner drains the engine's device work before this frees the head's buffers.
+         pub fn deinitDrained(d: *Self) void {
+             d.adapter.mtp_attached = false;
++            d.freeStatic();
+             if (d.scratch) |x| d.e.backend.release(x.buffer);
+             for (d.lanes) |*l| d.dropLane(l);
+             d.a.free(d.lanes);
+@@ -126,9 +276,28 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+         fn taps(p: *anyopaque) []const u32 {
+             return &self(p).tap;
+         }
++        fn absorbTailLimit() usize {
++            const proc = @import("sys").environment.Process{};
++            if (proc.get("TF_QWEN4_MTP_ABSORB_TAIL")) |raw| {
++                if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| return v else |_| {}
++            }
++            return 2048;
++        }
++        const adaptive_prior = [_]f64{ 0.72, 0.65, 0.55 };
+         fn facts(p: *anyopaque) dr.Facts {
+             const d = self(p);
+-            return .{ .depth = d.depth, .step_ms = 2, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .shared_heads = !d.lone_only };
++            if (d.adaptive and use_static) {
++                return .{
++                    .depth = d.depth,
++                    .step_ms = 0.90,
++                    .prior = &adaptive_prior,
++                    .plain_guard = false,
++                    .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2,
++                    .batched = !d.lone_only,
++                    .shared_heads = !d.lone_only,
++                };
++            }
++            return .{ .depth = d.depth, .step_ms = 1, .stream_bytes = d.lanes[0].state.bytes + d.e.c.wide() * 2, .batched = !d.lone_only, .shared_heads = !d.lone_only };
+         }
+         fn laneOf(d: *Self, s: *L.Stream) !struct { lane: *Lane, slot: *E.Slot } {
+             const slot = (try d.adapter.find(s)).slot orelse return error.Qwen4ForeignStream;
+@@ -140,36 +309,89 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             const x = try d.laneOf(s);
+             try x.lane.state.reset();
+             x.lane.absorbed = false;
++            x.lane.has_prefetched_tok0 = false;
+             x.lane.count = 0;
+-            x.lane.shift = 0;
++            x.lane.shift = s.cached;
+             x.lane.pend.rows = 0;
+         }
+         fn release(_: *anyopaque, _: *L.Stream) void {}
+         fn absorb(p: *anyopaque, items: []const dr.Absorb) !void {
+             const d = self(p);
++            const min_batch: usize = if (comptime use_static) (if (d.static_ok) 1 else 2) else 2;
++            if (!d.lone_only and items.len >= min_batch and items.len <= 128) {
++                var batch_total: usize = 0;
++                var batch_count: usize = 0;
++                var can_batch = true;
++                var all_propose = true;
++                for (items) |item| {
++                    if (!item.stream.drafts) continue;
++                    if (item.rows != null) { can_batch = false; break; }
++                    const x = try d.laneOf(item.stream);
++                    const n: usize = item.features.rows;
++                    if (n == 0 or item.follow.len < n) return error.Qwen4FeatureRows;
++                    if (item.start < x.lane.shift) return error.Qwen4DraftRowGap;
++                    if (item.prompt or x.lane.pend.rows > 0 or (item.start - x.lane.shift + n > x.lane.state.layout.capacity)) { can_batch = false; break; }
++                    if (!item.propose) all_propose = false;
++                    batch_total += n;
++                    batch_count += 1;
++                }
++                if (can_batch and batch_count >= min_batch and batch_total <= d.e.o.window) {
++                    try d.absorbBatch(items, batch_count, batch_total, all_propose);
++                    return;
++                }
++            }
++            const tail = absorbTailLimit();
+             for (items) |item| {
+                 if (!item.stream.drafts) continue;
+                 if (item.rows != null) return error.Qwen4TreeUnsupported;
+                 const x = try d.laneOf(item.stream);
+-                const n: usize = item.features.rows;
+-                if (n == 0 or item.follow.len < n) return error.Qwen4FeatureRows;
++                x.lane.has_prefetched_tok0 = false;
++                const raw_n: usize = item.features.rows;
++                if (raw_n == 0 or item.follow.len < raw_n) return error.Qwen4FeatureRows;
+                 if (item.start < x.lane.shift) return error.Qwen4DraftRowGap;
++                var eff_start = item.start;
++                var eff_follow = item.follow[0..raw_n];
++                if (item.prompt and tail > 0 and item.stream.prompt_len > tail + 1) {
++                    const cutoff: u64 = item.stream.prompt_len - 1 - tail;
++                    if (item.start + raw_n <= cutoff) {
++                        x.lane.pend.rows = 0;
++                        x.lane.shift = item.start + raw_n;
++                        x.lane.absorbed = false;
++                        x.lane.count = 0;
++                        continue;
++                    }
++                    if (item.start < cutoff) {
++                        const skip: usize = @intCast(cutoff - item.start);
++                        x.lane.pend.rows = 0;
++                        x.lane.shift = cutoff;
++                        eff_start = cutoff;
++                        eff_follow = item.follow[skip..raw_n];
++                    }
++                }
++                const n = eff_follow.len;
++                if (eff_start - x.lane.shift + n > x.lane.state.layout.capacity) {
++                    try x.lane.state.reset();
++                    x.lane.pend.rows = 0;
++                    x.lane.shift = eff_start;
++                    x.lane.absorbed = false;
++                    x.lane.count = 0;
++                }
+                 // A prompt step's rows wait for absorb_rows of them, or the prompt's last, then go in one pass.
+                 const pend = &x.lane.pend;
+                 const batched = d.absorb_rows > d.e.o.window and item.prompt and item.propose and n <= d.e.o.window;
+-                if (pend.rows > 0 and (!batched or item.start != pend.at + pend.rows or pend.rows + n > d.absorb_rows)) try d.flush(x.lane, x.slot);
++                if (pend.rows > 0 and (!batched or eff_start != pend.at + pend.rows or pend.rows + n > d.absorb_rows)) try d.flush(x.lane, x.slot);
+                 if (batched) {
+-                    if (pend.rows == 0) pend.at = item.start;
+-                    @memcpy(pend.follow[pend.rows..][0..n], item.follow[0..n]);
++                    if (pend.rows == 0) pend.at = eff_start;
++                    @memcpy(pend.follow[pend.rows..][0..n], eff_follow);
+                     pend.rows += n;
+-                    if (pend.rows == d.absorb_rows or item.start + n + 1 >= item.stream.prompt_len) try d.flush(x.lane, x.slot);
++                    if (pend.rows == d.absorb_rows or eff_start + n + 1 >= item.stream.prompt_len) try d.flush(x.lane, x.slot);
+                     continue;
+                 }
+                 if (d.lone_only and !item.propose) {
+                     // No draft follows (a shared round): the cache keeps its rows before these and leaves these out.
+-                    const kept: usize = @min(@as(usize, @intCast(item.start - x.lane.shift)), x.lane.state.pos);
++                    const kept: usize = @min(@as(usize, @intCast(eff_start - x.lane.shift)), x.lane.state.pos);
+                     try x.lane.state.rewind(kept);
+-                    x.lane.shift = item.start + n - kept;
++                    x.lane.shift = eff_start + n - kept;
+                     x.lane.absorbed = false;
+                     x.lane.count = 0;
+                     continue;
+@@ -180,7 +402,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                 while (at < n) {
+                     const take = @min(n - at, most);
+                     if (item.prompt) d.prompt_passes += 1;
+-                    try d.pass(x.lane, .{ .ring = .{ .slot = x.slot, .start = @intCast(item.start + at) } }, item.follow[at..][0..take], @intCast(item.start + at - x.lane.shift));
++                    try d.pass(x.lane, .{ .ring = .{ .slot = x.slot, .start = @intCast(eff_start + at) } }, eff_follow[at..][0..take], @intCast(eff_start + at - x.lane.shift));
+                     at += take;
+                 }
+                 x.lane.absorbed = true;
+@@ -190,13 +412,16 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+         fn flush(d: *Self, lane: *Lane, slot: *E.Slot) !void {
+             const n = lane.pend.rows;
+             lane.pend.rows = 0;
++            lane.has_prefetched_tok0 = false;
+             d.prompt_passes += 1;
+             try d.pass(lane, .{ .ring = .{ .slot = slot, .start = @intCast(lane.pend.at) } }, lane.pend.follow[0..n], @intCast(lane.pend.at - lane.shift));
+             lane.absorbed = true;
+         }
+         fn hold(p: *anyopaque, items: []const dr.Hold) !void {
+             const d = self(p);
+-            for (items) |item| {
++            if (items.len == 0) return;
++            if (items.len == 1 and !(use_static and d.static_ok)) {
++                const item = items[0];
+                 const x = try d.laneOf(item.stream);
+                 if (x.lane.pend.rows > 0) try d.flush(x.lane, x.slot);
+                 if (!x.lane.absorbed) return error.Qwen4NoDraftRow;
+@@ -206,7 +431,104 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                     if (j + 1 < depth) try d.pass(x.lane, .last, x.lane.held[j .. j + 1], x.lane.state.pos);
+                 }
+                 x.lane.count = depth;
++                return;
++            }
++            var lanes: [128]*Lane = undefined;
++            var depths: [128]u32 = undefined;
++            var max_d: u32 = 0;
++            for (items, 0..) |item, i| {
++                const x = try d.laneOf(item.stream);
++                if (x.lane.pend.rows > 0) try d.flush(x.lane, x.slot);
++                if (!x.lane.absorbed) return error.Qwen4NoDraftRow;
++                const dep: u32 = @min(item.depth, max_depth);
++                lanes[i] = x.lane;
++                depths[i] = dep;
++                if (dep > max_d) max_d = dep;
+             }
++            if (comptime use_static) {
++                if (d.static_ok and items.len <= 16) {
++                    var act_lanes: [16]*Lane = undefined;
++                    var cur_toks: [16]u32 = undefined;
++                    var m: usize = 0;
++                    var all_pre = true;
++                    for (0..items.len) |i| {
++                        if (0 < depths[i]) {
++                            act_lanes[m] = lanes[i];
++                            if (lanes[i].has_prefetched_tok0) {
++                                cur_toks[m] = lanes[i].prefetched_tok0;
++                            } else {
++                                all_pre = false;
++                            }
++                            lanes[i].has_prefetched_tok0 = false;
++                            m += 1;
++                        }
++                    }
++                    if (m > 0 and !all_pre) {
++                        try d.readoutBatch(act_lanes[0..m], cur_toks[0..m]);
++                    }
++                    var j: u32 = 0;
++                    while (j < max_d) : (j += 1) {
++                        var next_lanes: [16]*Lane = undefined;
++                        var next_toks: [16]u32 = undefined;
++                        var next_out: [16]u32 = undefined;
++                        var m_next: usize = 0;
++                        var k: usize = 0;
++                        for (0..items.len) |i| {
++                            if (j < depths[i]) {
++                                lanes[i].held[j] = cur_toks[k];
++                                if (j + 1 < depths[i]) {
++                                    next_lanes[m_next] = lanes[i];
++                                    next_toks[m_next] = cur_toks[k];
++                                    m_next += 1;
++                                }
++                                k += 1;
++                            }
++                        }
++                        if (m_next == 0) break;
++                        try d.passAndReadoutBatch(next_lanes[0..m_next], next_toks[0..m_next], next_out[0..m_next]);
++                        @memcpy(cur_toks[0..m_next], next_out[0..m_next]);
++                    }
++                    for (0..items.len) |i| lanes[i].count = depths[i];
++                    return;
++                }
++            }
++            var j: u32 = 0;
++            while (j < max_d) : (j += 1) {
++                var act_lanes: [128]*Lane = undefined;
++                var act_toks: [128]u32 = undefined;
++                var m: usize = 0;
++                for (0..items.len) |i| {
++                    if (j < depths[i]) {
++                        act_lanes[m] = lanes[i];
++                        m += 1;
++                    }
++                }
++                if (m == 0) break;
++                try d.readoutBatch(act_lanes[0..m], act_toks[0..m]);
++                var next_lanes: [128]*Lane = undefined;
++                var next_toks: [128]u32 = undefined;
++                var m_next: usize = 0;
++                var k: usize = 0;
++                for (0..items.len) |i| {
++                    if (j < depths[i]) {
++                        lanes[i].held[j] = act_toks[k];
++                        if (j + 1 < depths[i]) {
++                            next_lanes[m_next] = lanes[i];
++                            next_toks[m_next] = act_toks[k];
++                            m_next += 1;
++                        }
++                        k += 1;
++                    }
++                }
++                if (m_next > 0) {
++                    if (m_next == 1) {
++                        try d.pass(next_lanes[0], .last, next_toks[0..1], next_lanes[0].state.pos);
++                    } else {
++                        try d.passBatchLast(next_lanes[0..m_next], next_toks[0..m_next]);
++                    }
++                }
++            }
++            for (0..items.len) |i| lanes[i].count = depths[i];
+         }
+         fn held(p: *anyopaque, streams: []const *L.Stream, out: []const []u32) !void {
+             const d = self(p);
+@@ -223,6 +545,75 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+         fn read(d: *Self, t: T, out: []u16) !void {
+             try d.e.backend.read(t.buffer, t.offset, std.mem.sliceAsBytes(out));
+         }
++
++        fn qsaBkt(d: *const Self, live: usize) u16 {
++            const ratio = d.c.index_ratio;
++            const limit = (d.c.index_budget / ratio) * ratio + ratio - 1;
++            if (live <= 512) return 1;
++            if (live <= limit) return 2;
++            return @intCast(100 + (live / 16384));
++        }
++        fn findMtpGraph(d: *Self, key: MtpGraphKey) ?*MtpGraphEntry {
++            for (&d.mtp_graphs) |*ge| {
++                if (ge.valid and std.meta.eql(ge.key, key)) {
++                    d.mtp_graph_tick += 1;
++                    ge.last_use = d.mtp_graph_tick;
++                    return ge;
++                }
++            }
++            return null;
++        }
++        fn storeMtpGraph(d: *Self, key: MtpGraphKey, exec: MtpExec) void {
++            var slot_idx: usize = 0;
++            var best_tick: u64 = std.math.maxInt(u64);
++            var found_empty = false;
++            for (&d.mtp_graphs, 0..) |*ge, i| {
++                if (!ge.valid) {
++                    slot_idx = i;
++                    found_empty = true;
++                    break;
++                }
++                if (ge.last_use < best_tick) {
++                    best_tick = ge.last_use;
++                    slot_idx = i;
++                }
++            }
++            if (!found_empty) {
++                if (comptime use_static) d.e.gpu.destroyMtpExec(&d.mtp_graphs[slot_idx].exec);
++                d.mtp_graphs[slot_idx].valid = false;
++            }
++            d.mtp_graph_tick += 1;
++            d.mtp_graphs[slot_idx] = .{ .valid = true, .key = key, .exec = exec, .last_use = d.mtp_graph_tick };
++        }
++        fn shouldCaptureMtp(d: *Self, key: MtpGraphKey) bool {
++            if (key.kind != .absorb_ro or key.m == 1) return true;
++            for (d.seen_keys[0..d.seen_len]) |sk| {
++                if (std.meta.eql(sk, key)) return true;
++            }
++            d.seen_keys[d.seen_pos] = key;
++            d.seen_pos = (d.seen_pos + 1) % d.seen_keys.len;
++            if (d.seen_len < d.seen_keys.len) d.seen_len += 1;
++            return false;
++        }
++
++        fn encodeReadoutFromLast(d: *Self, m: usize, src_rows_ptr: u64) !bool {
++            const c = &d.c;
++            try d.arena().rewind(0);
++            var o = d.ops();
++            const h = try d.arena().take(m, c.wide(), .bf16);
++            try d.e.gpu.indexedCopyBf16(d.lanes_last_buf.?.ptr, h.buffer.ptr + h.offset, src_rows_ptr, d.d_seq_rows.?.ptr, m, c.wide());
++            const normed = try o.hcNorm(0, .readout, h, c.hidden, c.eps);
++            const low = (try o.hcDownAct(0, .readout, normed, c.streams)) orelse
++                try o.hcActivate(try o.hcProject(0, .readout, hybrid.Projection.down, normed), c.streams);
++            const mixed = (try o.hcUpMix(0, .readout, low, normed, c.streams)) orelse
++                try o.hcMix(try o.hcProject(0, .readout, hybrid.Projection.up, low), normed, c.streams);
++            if (comptime @hasDecl(G, "headArgmax")) {
++                const out_buf: T = .{ .buffer = d.d_toks_out.?, .offset = 0, .rows = m, .width = 1, .kind = .i32 };
++                if (try d.e.gpu.headArgmax(mixed, out_buf)) return true;
++            }
++            return false;
++        }
++
+         /// The greedy draft after the lane's last row: the head's readout mixer and the target's lm_head.
+         fn readout(d: *Self, lane: *Lane) !u32 {
+             const c = &d.c;
+@@ -231,21 +622,124 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             try d.arena().rewind(0);
+             var o = d.ops();
+             const h = try d.arena().take(1, c.wide(), .bf16);
+-            try d.e.backend.copy(h.buffer, h.offset, lane.last, 0, c.wide() * 2);
++            try d.e.backend.copy(h.buffer, h.offset, lane.last, d.laneLastOffset(lane), c.wide() * 2);
+             const normed = try o.hcNorm(0, .readout, h, c.hidden, c.eps);
+             const low = try o.hcActivate(try o.hcProject(0, .readout, hybrid.Projection.down, normed), c.streams);
+             const mixed = try o.hcMix(try o.hcProject(0, .readout, hybrid.Projection.up, low), normed, c.streams);
++            if (comptime @hasDecl(G, "headArgmax")) {
++                const out_tok = try d.arena().take(1, 1, .i32);
++                if (try d.e.gpu.headArgmax(mixed, out_tok)) {
++                    try d.e.gpu.submit();
++                    var tok: [1]u32 = undefined;
++                    try d.e.backend.read(out_tok.buffer, out_tok.offset, std.mem.sliceAsBytes(&tok));
++                    return tok[0];
++                }
++            }
+             const logits = try o.project(d.view.head, mixed);
++            if (comptime @hasDecl(G, "argmaxBf16")) {
++                const out_tok = try d.arena().take(1, 1, .i32);
++                if (try d.e.gpu.argmaxBf16(logits, out_tok)) {
++                    try d.e.gpu.submit();
++                    var tok: [1]u32 = undefined;
++                    try d.e.backend.read(out_tok.buffer, out_tok.offset, std.mem.sliceAsBytes(&tok));
++                    return tok[0];
++                }
++            }
+             try d.e.gpu.submit();
+             const row = try d.a.alloc(u16, c.vocab);
+             defer d.a.free(row);
+             try d.read(logits, row);
+             return host.argmax(row);
+         }
++        fn readoutBatch(d: *Self, batch_lanes: []const *Lane, out_toks: []u32) !void {
++            const m = batch_lanes.len;
++            const c = &d.c;
++            if (comptime use_static) {
++                if (d.static_ok and m <= 16) {
++                    try d.e.gpu.begin();
++                    errdefer d.e.gpu.discard();
++                    for (batch_lanes, 0..) |lane, i| d.h_dst_rows[i] = @intCast(lane.idx);
++                    try d.e.gpu.htodAsync(d.d_dst_rows.?.ptr, d.h_dst_rows[0..m]);
++                    const key: MtpGraphKey = .{ .kind = .readout, .m = @intCast(m), .total_n = @intCast(m), .propose = 1 };
++                    var handled = false;
++                    if (d.use_mtp_graph) {
++                        if (d.findMtpGraph(key)) |ge| {
++                            try d.e.gpu.launchMtpExec(ge.exec);
++                            handled = true;
++                        } else {
++                            try d.e.gpu.beginMtpCapture();
++                            errdefer d.e.gpu.abortMtpCapture();
++                            const ok = try d.encodeReadoutFromLast(m, d.d_dst_rows.?.ptr);
++                            if (ok) {
++                                var exec = try d.e.gpu.endMtpCapture();
++                                errdefer d.e.gpu.destroyMtpExec(&exec);
++                                d.storeMtpGraph(key, exec);
++                                try d.e.gpu.launchMtpExec(exec);
++                                handled = true;
++                            } else {
++                                d.e.gpu.abortMtpCapture();
++                            }
++                        }
++                    } else {
++                        handled = try d.encodeReadoutFromLast(m, d.d_dst_rows.?.ptr);
++                    }
++                    if (handled) {
++                        try d.e.gpu.dtohAsync(d.h_toks_out[0..m], d.d_toks_out.?.ptr);
++                        try d.e.gpu.syncStream();
++                        @memcpy(out_toks, d.h_toks_out[0..m]);
++                        return;
++                    }
++                }
++            }
++            const width = c.wide() * 2;
++            try d.e.gpu.begin();
++            errdefer d.e.gpu.discard();
++            try d.arena().rewind(0);
++            var o = d.ops();
++            const h = try d.arena().take(m, c.wide(), .bf16);
++            for (batch_lanes, 0..) |lane, i| {
++                try d.e.backend.copy(h.buffer, h.offset + i * width, lane.last, d.laneLastOffset(lane), width);
++            }
++            const normed = try o.hcNorm(0, .readout, h, c.hidden, c.eps);
++            const low = (try o.hcDownAct(0, .readout, normed, c.streams)) orelse
++                try o.hcActivate(try o.hcProject(0, .readout, hybrid.Projection.down, normed), c.streams);
++            const mixed = (try o.hcUpMix(0, .readout, low, normed, c.streams)) orelse
++                try o.hcMix(try o.hcProject(0, .readout, hybrid.Projection.up, low), normed, c.streams);
++            if (comptime @hasDecl(G, "headArgmax")) {
++                const out_buf = try d.arena().take(m, 1, .i32);
++                if (try d.e.gpu.headArgmax(mixed, out_buf)) {
++                    try d.e.gpu.submit();
++                    try d.e.backend.read(out_buf.buffer, out_buf.offset, std.mem.sliceAsBytes(out_toks));
++                    return;
++                }
++            }
++            const logits = try o.project(d.view.head, mixed);
++            if (comptime @hasDecl(G, "argmaxBf16")) {
++                const out_buf = try d.arena().take(m, 1, .i32);
++                if (try d.e.gpu.argmaxBf16(logits, out_buf)) {
++                    try d.e.gpu.submit();
++                    try d.e.backend.read(out_buf.buffer, out_buf.offset, std.mem.sliceAsBytes(out_toks));
++                    return;
++                }
++            }
++            try d.e.gpu.submit();
++            const row = try d.a.alloc(u16, c.vocab);
++            defer d.a.free(row);
++            for (0..m) |i| {
++                try d.read(try logits.row(i), row);
++                out_toks[i] = host.argmax(row);
++            }
++        }
+         /// The head's layer over `tokens` at cache rows [start, start + n); its last row's output becomes `lane.last`.
+         fn pass(d: *Self, lane: *Lane, src: Source, tokens: []const u32, start: usize) !void {
+             const c = &d.c;
+             const n = tokens.len;
++            if (src == .last and start + n > lane.state.layout.capacity) {
++                try lane.state.reset();
++                lane.shift += start;
++                lane.count = 0;
++                return d.pass(lane, src, tokens, 0);
++            }
+             if (start > lane.state.pos) return error.Qwen4DraftRowGap;
+             try lane.state.rewind(start);
+             try lane.state.begin(n);
+@@ -274,10 +768,20 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             const width = c.wide() * 2;
+             const hidden = try sc.take(n, c.wide(), .bf16);
+             switch (src) {
+-                .last => try d.e.backend.copy(hidden.buffer, hidden.offset, lane.last, 0, width),
+-                .ring => |r| for (0..n) |i| {
+-                    const at = try d.e.featureRow(r.slot, r.start + i);
+-                    try d.e.backend.copy(hidden.buffer, hidden.offset + i * width, r.slot.rows.?, at * width, width);
++                .last => try d.e.backend.copy(hidden.buffer, hidden.offset, lane.last, d.laneLastOffset(lane), width),
++                .ring => |r| {
++                    var i: usize = 0;
++                    while (i < n) {
++                        const at0 = try d.e.featureRow(r.slot, r.start + i);
++                        var run: usize = 1;
++                        while (i + run < n) {
++                            const at_next = try d.e.featureRow(r.slot, r.start + i + run);
++                            if (at_next != at0 + run) break;
++                            run += 1;
++                        }
++                        try d.e.backend.copy(hidden.buffer, hidden.offset + i * width, r.slot.rows.?, at0 * width, run * width);
++                        i += run;
++                    }
+                 },
+             }
+             const sums = try sc.take(n, c.wide() / 256, .f32);
+@@ -297,21 +801,504 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             const geometry = try graph.geometry(c, try graph.layers(c, &ls));
+             _ = try graph.forward(&m, geometry, &lane.state, tokens);
+             const h = o.hidden orelse return error.Qwen4ResidualMissing;
+-            try d.e.backend.copy(lane.last, 0, h.buffer, h.offset + (n - 1) * width, width);
++            try d.e.backend.copy(lane.last, d.laneLastOffset(lane), h.buffer, h.offset + (n - 1) * width, width);
+             try d.e.gpu.submit();
+             try lane.state.keep(n);
+         }
+-        /// The routed MLP of the head's last row: host routing, each picked expert's own projections, host combine.
+-        fn experts(d: *Self, o: *Ops, x: T) !T {
++        fn absorbBatch(d: *Self, items: []const dr.Absorb, batch_count: usize, total_n: usize, all_propose: bool) !void {
++            const Batch = @import("batch_state.zig").Batch(State);
++            const c = &d.c;
++            const width = c.wide() * 2;
++            var b_lanes: [128]*Lane = undefined;
++            var b_slots: [128]*E.Slot = undefined;
++            var b_starts: [128]u64 = undefined;
++            var b_counts: [128]usize = undefined;
++            var keep_rows: [128]usize = undefined;
++            var segs: [128]Batch.Segment = undefined;
++            var tokens_buf: [1024]u32 = undefined;
++            const all_tokens = if (total_n <= tokens_buf.len) tokens_buf[0..total_n] else try d.a.alloc(u32, total_n);
++            defer if (total_n > tokens_buf.len) d.a.free(all_tokens);
++            var k: usize = 0;
++            var off: usize = 0;
++            for (items) |item| {
++                if (!item.stream.drafts) continue;
++                const x = try d.laneOf(item.stream);
++                const n: usize = item.features.rows;
++                b_lanes[k] = x.lane;
++                b_slots[k] = x.slot;
++                b_starts[k] = item.start;
++                b_counts[k] = n;
++                @memcpy(all_tokens[off..][0..n], item.follow[0..n]);
++                keep_rows[k] = off + n - 1;
++                off += n;
++                k += 1;
++            }
++            var begun: usize = 0;
++            errdefer {
++                for (0..begun) |bi| {
++                    b_lanes[bi].state.poison();
++                    b_lanes[bi].absorbed = false;
++                    b_lanes[bi].has_prefetched_tok0 = false;
++                }
++            }
++            off = 0;
++            for (0..batch_count) |bi| {
++                const start: usize = @intCast(b_starts[bi] - b_lanes[bi].shift);
++                if (start > b_lanes[bi].state.pos) return error.Qwen4DraftRowGap;
++                try b_lanes[bi].state.rewind(start);
++                try b_lanes[bi].state.begin(b_counts[bi]);
++                segs[bi] = .{ .state = &b_lanes[bi].state, .tokens = all_tokens[off..][0..b_counts[bi]] };
++                off += b_counts[bi];
++                begun += 1;
++            }
++            var batch: Batch = .{ .items = segs[0..batch_count] };
++            if (comptime use_static) {
++                if (d.static_ok and batch_count <= 16 and total_n <= 32) {
++                    try d.e.gpu.begin();
++                    errdefer d.e.gpu.discard();
++                    var r_at: usize = 0;
++                    for (0..batch_count) |bi| {
++                        const n = b_counts[bi];
++                        const slot_ptr = b_slots[bi].rows.?.ptr;
++                        for (0..n) |i| {
++                            d.h_src_ptrs[r_at] = slot_ptr;
++                            d.h_src_rows[r_at] = @intCast(try d.e.featureRow(b_slots[bi], b_starts[bi] + i));
++                            r_at += 1;
++                        }
++                        d.h_pos0[bi] = @intCast(b_lanes[bi].state.base_pos);
++                        d.h_dst_rows[bi] = @intCast(b_lanes[bi].idx);
++                        d.h_keep_rows[bi] = @intCast(keep_rows[bi]);
++                    }
++                    for (all_tokens, 0..) |token, r| {
++                        try d.e.model.weights.lookup(d.e.model.embedding, token, d.raw_emb, &d.problem);
++                        host.norm(d.raw_emb, d.head.embedding_norm, c.eps, d.h_xe[r * c.hidden ..][0..c.hidden]);
++                    }
++                    try d.e.gpu.htodAsync(d.d_xe.?.ptr, d.h_xe[0 .. total_n * c.hidden]);
++                    try d.e.gpu.htodAsync(d.d_pos0.?.ptr, d.h_pos0[0..batch_count]);
++                    try d.e.gpu.htodAsync(d.d_src_ptrs.?.ptr, d.h_src_ptrs[0..total_n]);
++                    try d.e.gpu.htodAsync(d.d_src_rows.?.ptr, d.h_src_rows[0..total_n]);
++                    try d.e.gpu.htodAsync(d.d_dst_rows.?.ptr, d.h_dst_rows[0..batch_count]);
++                    try d.e.gpu.htodAsync(d.d_keep_rows.?.ptr, d.h_keep_rows[0..batch_count]);
++
++                    var key: MtpGraphKey = .{
++                        .kind = .absorb_ro,
++                        .m = @intCast(batch_count),
++                        .total_n = @intCast(total_n),
++                        .propose = @intFromBool(all_propose),
++                    };
++                    for (0..batch_count) |bi| {
++                        key.lanes[bi] = @intCast(b_lanes[bi].idx);
++                        key.lens[bi] = @intCast(b_counts[bi]);
++                        key.bkts[bi] = d.qsaBkt(b_lanes[bi].state.base_pos + b_counts[bi]);
++                    }
++
++                    const encodeAbsorb = struct {
++                        fn run(dr_s: *Self, b_ptr: *Batch, toks: []const u32, kr_slice: []const usize, bc: usize, tn: usize, prop: bool) !bool {
++                            dr_s.e.gpu.setMtpUsePos0(true);
++                            defer dr_s.e.gpu.setMtpUsePos0(false);
++                            try dr_s.arena().rewind(0);
++                            var o = dr_s.ops();
++                            const sc = dr_s.arena();
++                            const cc = &dr_s.c;
++                            const xe_t: T = .{ .buffer = dr_s.d_xe.?, .offset = 0, .rows = tn, .width = cc.hidden, .kind = .bf16 };
++                            const embedded = try o.project(dr_s.head.fc_embedding, xe_t);
++                            const hidden = try sc.take(tn, cc.wide(), .bf16);
++                            try dr_s.e.gpu.gatherPtrsBf16(dr_s.d_src_ptrs.?.ptr, dr_s.d_src_rows.?.ptr, hidden, tn);
++                            const sums = try sc.take(tn, cc.wide() / 256, .f32);
++                            const normed = try sc.take(tn, cc.wide(), .bf16);
++                            try dr_s.e.gpu.hcNorm(dr_s.head.hidden_norm, hidden, sums, normed, cc.eps);
++                            const streams = try o.project(dr_s.head.fc_hidden, .{ .buffer = normed.buffer, .offset = normed.offset, .rows = tn * cc.streams, .width = cc.hidden, .kind = .bf16 });
++                            const input: T = .{ .buffer = streams.buffer, .offset = streams.offset, .rows = tn, .width = cc.wide(), .kind = .bf16 };
++                            const ones_t: T = .{ .buffer = dr_s.ones_buf.?, .offset = 0, .rows = tn, .width = cc.streams, .kind = .bf16 };
++                            try dr_s.e.gpu.writeback(input, embedded, ones_t, input);
++                            var m_head: Head = .{ .o = &o, .d = dr_s, .input = input, .keep_rows = kr_slice };
++                            var ls: [1]graph.Layer = undefined;
++                            const geometry = try graph.geometry(cc, try graph.layers(cc, &ls));
++                            _ = try graph.forward(&m_head, geometry, b_ptr, toks);
++                            const h = o.hidden orelse return error.Qwen4ResidualMissing;
++                            try dr_s.e.gpu.indexedCopyBf16(h.buffer.ptr + h.offset, dr_s.lanes_last_buf.?.ptr, dr_s.d_keep_rows.?.ptr, dr_s.d_dst_rows.?.ptr, bc, cc.wide());
++                            if (prop) {
++                                return try dr_s.encodeReadoutFromLast(bc, dr_s.d_dst_rows.?.ptr);
++                            }
++                            return true;
++                        }
++                    }.run;
++
++                    var ro_done = !all_propose;
++                    if (d.use_mtp_graph) {
++                        if (d.findMtpGraph(key)) |ge| {
++                            try d.e.gpu.launchMtpExec(ge.exec);
++                            try batch.admit(total_n);
++                            try batch.captured(0);
++                            try batch.advanced(all_tokens);
++                            ro_done = true;
++                        } else if (d.shouldCaptureMtp(key)) {
++                            try d.e.gpu.beginMtpCapture();
++                            errdefer d.e.gpu.abortMtpCapture();
++                            const ok = try encodeAbsorb(d, &batch, all_tokens, keep_rows[0..batch_count], batch_count, total_n, all_propose);
++                            if (ok) {
++                                var exec = try d.e.gpu.endMtpCapture();
++                                errdefer d.e.gpu.destroyMtpExec(&exec);
++                                d.storeMtpGraph(key, exec);
++                                try d.e.gpu.launchMtpExec(exec);
++                                ro_done = true;
++                            } else {
++                                d.e.gpu.abortMtpCapture();
++                                ro_done = false;
++                            }
++                        } else {
++                            const abs_ok = try encodeAbsorb(d, &batch, all_tokens, keep_rows[0..batch_count], batch_count, total_n, false);
++                            if (all_propose and abs_ok) {
++                                const ro_key: MtpGraphKey = .{ .kind = .readout, .m = @intCast(batch_count), .total_n = @intCast(batch_count), .propose = 1 };
++                                if (d.findMtpGraph(ro_key)) |ro_ge| {
++                                    try d.e.gpu.launchMtpExec(ro_ge.exec);
++                                    ro_done = true;
++                                } else {
++                                    try d.e.gpu.beginMtpCapture();
++                                    errdefer d.e.gpu.abortMtpCapture();
++                                    const ok_ro = try d.encodeReadoutFromLast(batch_count, d.d_dst_rows.?.ptr);
++                                    if (ok_ro) {
++                                        var ro_exec = try d.e.gpu.endMtpCapture();
++                                        errdefer d.e.gpu.destroyMtpExec(&ro_exec);
++                                        d.storeMtpGraph(ro_key, ro_exec);
++                                        try d.e.gpu.launchMtpExec(ro_exec);
++                                        ro_done = true;
++                                    } else {
++                                        d.e.gpu.abortMtpCapture();
++                                        ro_done = false;
++                                    }
++                                }
++                            } else {
++                                ro_done = false;
++                            }
++                        }
++                    } else {
++                        ro_done = try encodeAbsorb(d, &batch, all_tokens, keep_rows[0..batch_count], batch_count, total_n, all_propose);
++                    }
++                    if (all_propose and ro_done) {
++                        try d.e.gpu.dtohAsync(d.h_toks_out[0..batch_count], d.d_toks_out.?.ptr);
++                    }
++                    try d.e.gpu.syncStream();
++                    for (0..batch_count) |bi| {
++                        try b_lanes[bi].state.keep(b_counts[bi]);
++                        b_lanes[bi].absorbed = true;
++                        b_lanes[bi].has_prefetched_tok0 = (all_propose and ro_done);
++                        if (all_propose and ro_done) b_lanes[bi].prefetched_tok0 = d.h_toks_out[bi];
++                    }
++                    return;
++                }
++            }
++
++            try d.e.gpu.begin();
++            errdefer d.e.gpu.discard();
++            try d.arena().rewind(0);
++            var o = d.ops();
++            const sc = d.arena();
++            const rows = try d.a.alloc(u16, total_n * c.hidden);
++            defer d.a.free(rows);
++            const raw = try d.a.alloc(u16, c.hidden);
++            defer d.a.free(raw);
++            for (all_tokens, 0..) |token, r| {
++                try d.e.model.weights.lookup(d.e.model.embedding, token, raw, &d.problem);
++                host.norm(raw, d.head.embedding_norm, c.eps, rows[r * c.hidden ..][0..c.hidden]);
++            }
++            const xe = try sc.take(total_n, c.hidden, .bf16);
++            try d.e.backend.write(xe.buffer, xe.offset, std.mem.sliceAsBytes(rows));
++            const embedded = try o.project(d.head.fc_embedding, xe);
++            const hidden = try sc.take(total_n, c.wide(), .bf16);
++            off = 0;
++            for (0..batch_count) |bi| {
++                const n = b_counts[bi];
++                var i: usize = 0;
++                while (i < n) {
++                    const at0 = try d.e.featureRow(b_slots[bi], b_starts[bi] + i);
++                    var run: usize = 1;
++                    while (i + run < n) {
++                        const at_next = try d.e.featureRow(b_slots[bi], b_starts[bi] + i + run);
++                        if (at_next != at0 + run) break;
++                        run += 1;
++                    }
++                    try d.e.backend.copy(hidden.buffer, hidden.offset + (off + i) * width, b_slots[bi].rows.?, at0 * width, run * width);
++                    i += run;
++                }
++                off += n;
++            }
++            const sums = try sc.take(total_n, c.wide() / 256, .f32);
++            const normed = try sc.take(total_n, c.wide(), .bf16);
++            try d.e.gpu.hcNorm(d.head.hidden_norm, hidden, sums, normed, c.eps);
++            const streams = try o.project(d.head.fc_hidden, .{ .buffer = normed.buffer, .offset = normed.offset, .rows = total_n * c.streams, .width = c.hidden, .kind = .bf16 });
++            const input: T = .{ .buffer = streams.buffer, .offset = streams.offset, .rows = total_n, .width = c.wide(), .kind = .bf16 };
++            const ones = try sc.take(total_n, c.streams, .bf16);
++            const unit = try d.a.alloc(u16, total_n * c.streams);
++            defer d.a.free(unit);
++            @memset(unit, host.bf16(1));
++            try d.e.backend.write(ones.buffer, ones.offset, std.mem.sliceAsBytes(unit));
++            try d.e.gpu.writeback(input, embedded, ones, input);
++            var m_head: Head = .{ .o = &o, .d = d, .input = input, .keep_rows = keep_rows[0..batch_count] };
++            var ls: [1]graph.Layer = undefined;
++            const geometry = try graph.geometry(c, try graph.layers(c, &ls));
++            _ = try graph.forward(&m_head, geometry, &batch, all_tokens);
++            const h = o.hidden orelse return error.Qwen4ResidualMissing;
++            for (0..batch_count) |bi| {
++                try d.e.backend.copy(b_lanes[bi].last, d.laneLastOffset(b_lanes[bi]), h.buffer, h.offset + keep_rows[bi] * width, width);
++            }
++            try d.e.gpu.submit();
++            for (0..batch_count) |bi| {
++                try b_lanes[bi].state.keep(b_counts[bi]);
++                b_lanes[bi].absorbed = true;
++                b_lanes[bi].has_prefetched_tok0 = false;
++            }
++        }
++        fn passAndReadoutBatch(d: *Self, batch_lanes: []const *Lane, tokens: []const u32, out_toks: []u32) !void {
++            if (comptime !use_static) {
++                try d.passBatchLast(batch_lanes, tokens);
++                try d.readoutBatch(batch_lanes, out_toks);
++                return;
++            }
++            const Batch = @import("batch_state.zig").Batch(State);
++            const c = &d.c;
++            const m = batch_lanes.len;
++            var keep_rows: [16]usize = undefined;
++            var segs: [16]Batch.Segment = undefined;
++            var begun: usize = 0;
++            errdefer {
++                for (0..begun) |bi| {
++                    batch_lanes[bi].state.poison();
++                    batch_lanes[bi].absorbed = false;
++                }
++            }
++            for (batch_lanes, 0..) |lane, bi| {
++                if (lane.state.pos + 1 > lane.state.layout.capacity) {
++                    const old_pos = lane.state.pos;
++                    try lane.state.reset();
++                    lane.shift += old_pos;
++                    lane.count = 0;
++                }
++                try lane.state.begin(1);
++                segs[bi] = .{ .state = &lane.state, .tokens = tokens[bi .. bi + 1] };
++                keep_rows[bi] = bi;
++                begun += 1;
++            }
++            var batch: Batch = .{ .items = segs[0..m] };
++            try d.e.gpu.begin();
++            errdefer d.e.gpu.discard();
++            for (tokens, 0..) |token, r| {
++                try d.e.model.weights.lookup(d.e.model.embedding, token, d.raw_emb, &d.problem);
++                host.norm(d.raw_emb, d.head.embedding_norm, c.eps, d.h_xe[r * c.hidden ..][0..c.hidden]);
++            }
++            for (batch_lanes, 0..) |lane, bi| {
++                d.h_pos0[bi] = @intCast(lane.state.base_pos);
++                d.h_src_rows[bi] = @intCast(lane.idx);
++            }
++            try d.e.gpu.htodAsync(d.d_xe.?.ptr, d.h_xe[0 .. m * c.hidden]);
++            try d.e.gpu.htodAsync(d.d_pos0.?.ptr, d.h_pos0[0..m]);
++            try d.e.gpu.htodAsync(d.d_src_rows.?.ptr, d.h_src_rows[0..m]);
++
++            var key: MtpGraphKey = .{ .kind = .pass_readout, .m = @intCast(m), .total_n = @intCast(m), .propose = 1 };
++            for (batch_lanes, 0..) |lane, bi| {
++                key.lanes[bi] = @intCast(lane.idx);
++                key.lens[bi] = 1;
++                key.bkts[bi] = d.qsaBkt(lane.state.base_pos + 1);
++            }
++
++            const encodePR = struct {
++                fn run(dr_s: *Self, b_ptr: *Batch, toks: []const u32, kr_slice: []const usize, mm: usize) !bool {
++                    dr_s.e.gpu.setMtpUsePos0(true);
++                    defer dr_s.e.gpu.setMtpUsePos0(false);
++                    try dr_s.arena().rewind(0);
++                    var o = dr_s.ops();
++                    const sc = dr_s.arena();
++                    const cc = &dr_s.c;
++                    const xe_t: T = .{ .buffer = dr_s.d_xe.?, .offset = 0, .rows = mm, .width = cc.hidden, .kind = .bf16 };
++                    const embedded = try o.project(dr_s.head.fc_embedding, xe_t);
++                    const hidden = try sc.take(mm, cc.wide(), .bf16);
++                    try dr_s.e.gpu.indexedCopyBf16(dr_s.lanes_last_buf.?.ptr, hidden.buffer.ptr + hidden.offset, dr_s.d_src_rows.?.ptr, dr_s.d_seq_rows.?.ptr, mm, cc.wide());
++                    const sums = try sc.take(mm, cc.wide() / 256, .f32);
++                    const normed = try sc.take(mm, cc.wide(), .bf16);
++                    try dr_s.e.gpu.hcNorm(dr_s.head.hidden_norm, hidden, sums, normed, cc.eps);
++                    const streams = try o.project(dr_s.head.fc_hidden, .{ .buffer = normed.buffer, .offset = normed.offset, .rows = mm * cc.streams, .width = cc.hidden, .kind = .bf16 });
++                    const input: T = .{ .buffer = streams.buffer, .offset = streams.offset, .rows = mm, .width = cc.wide(), .kind = .bf16 };
++                    const ones_t: T = .{ .buffer = dr_s.ones_buf.?, .offset = 0, .rows = mm, .width = cc.streams, .kind = .bf16 };
++                    try dr_s.e.gpu.writeback(input, embedded, ones_t, input);
++                    var m_head: Head = .{ .o = &o, .d = dr_s, .input = input, .keep_rows = kr_slice };
++                    var ls: [1]graph.Layer = undefined;
++                    const geometry = try graph.geometry(cc, try graph.layers(cc, &ls));
++                    _ = try graph.forward(&m_head, geometry, b_ptr, toks);
++                    const h = o.hidden orelse return error.Qwen4ResidualMissing;
++                    try dr_s.e.gpu.indexedCopyBf16(h.buffer.ptr + h.offset, dr_s.lanes_last_buf.?.ptr, dr_s.d_seq_rows.?.ptr, dr_s.d_src_rows.?.ptr, mm, cc.wide());
++                    return try dr_s.encodeReadoutFromLast(mm, dr_s.d_src_rows.?.ptr);
++                }
++            }.run;
++
++            var ok = false;
++            if (d.use_mtp_graph) {
++                if (d.findMtpGraph(key)) |ge| {
++                    try d.e.gpu.launchMtpExec(ge.exec);
++                    try batch.admit(m);
++                    try batch.captured(0);
++                    try batch.advanced(tokens);
++                    ok = true;
++                } else {
++                    try d.e.gpu.beginMtpCapture();
++                    errdefer d.e.gpu.abortMtpCapture();
++                    ok = try encodePR(d, &batch, tokens, keep_rows[0..m], m);
++                    if (ok) {
++                        var exec = try d.e.gpu.endMtpCapture();
++                        errdefer d.e.gpu.destroyMtpExec(&exec);
++                        d.storeMtpGraph(key, exec);
++                        try d.e.gpu.launchMtpExec(exec);
++                    } else {
++                        d.e.gpu.abortMtpCapture();
++                    }
++                }
++            } else {
++                ok = try encodePR(d, &batch, tokens, keep_rows[0..m], m);
++            }
++            if (ok) {
++                try d.e.gpu.dtohAsync(d.h_toks_out[0..m], d.d_toks_out.?.ptr);
++                try d.e.gpu.syncStream();
++                @memcpy(out_toks, d.h_toks_out[0..m]);
++                for (batch_lanes) |lane| try lane.state.keep(1);
++                return;
++            }
++            // Fallback if headArgmax unavailable
++            try d.e.gpu.syncStream();
++            for (batch_lanes) |lane| try lane.state.keep(1);
++            try d.readoutBatch(batch_lanes, out_toks);
++        }
++        fn passBatchLast(d: *Self, batch_lanes: []const *Lane, tokens: []const u32) !void {
++            const Batch = @import("batch_state.zig").Batch(State);
++            const c = &d.c;
++            const m = batch_lanes.len;
++            const width = c.wide() * 2;
++            var keep_rows: [128]usize = undefined;
++            var segs: [128]Batch.Segment = undefined;
++            var begun: usize = 0;
++            errdefer {
++                for (0..begun) |bi| {
++                    batch_lanes[bi].state.poison();
++                    batch_lanes[bi].absorbed = false;
++                }
++            }
++            for (batch_lanes, 0..) |lane, bi| {
++                if (lane.state.pos + 1 > lane.state.layout.capacity) {
++                    const old_pos = lane.state.pos;
++                    try lane.state.reset();
++                    lane.shift += old_pos;
++                    lane.count = 0;
++                }
++                try lane.state.begin(1);
++                segs[bi] = .{ .state = &lane.state, .tokens = tokens[bi .. bi + 1] };
++                keep_rows[bi] = bi;
++                begun += 1;
++            }
++            var batch: Batch = .{ .items = segs[0..m] };
++            try d.e.gpu.begin();
++            errdefer d.e.gpu.discard();
++            try d.arena().rewind(0);
++            var o = d.ops();
++            const sc = d.arena();
++            const rows = try d.a.alloc(u16, m * c.hidden);
++            defer d.a.free(rows);
++            const raw = try d.a.alloc(u16, c.hidden);
++            defer d.a.free(raw);
++            for (tokens, 0..) |token, r| {
++                try d.e.model.weights.lookup(d.e.model.embedding, token, raw, &d.problem);
++                host.norm(raw, d.head.embedding_norm, c.eps, rows[r * c.hidden ..][0..c.hidden]);
++            }
++            const xe = try sc.take(m, c.hidden, .bf16);
++            try d.e.backend.write(xe.buffer, xe.offset, std.mem.sliceAsBytes(rows));
++            const embedded = try o.project(d.head.fc_embedding, xe);
++            const hidden = try sc.take(m, c.wide(), .bf16);
++            for (batch_lanes, 0..) |lane, bi| {
++                try d.e.backend.copy(hidden.buffer, hidden.offset + bi * width, lane.last, d.laneLastOffset(lane), width);
++            }
++            const sums = try sc.take(m, c.wide() / 256, .f32);
++            const normed = try sc.take(m, c.wide(), .bf16);
++            try d.e.gpu.hcNorm(d.head.hidden_norm, hidden, sums, normed, c.eps);
++            const streams = try o.project(d.head.fc_hidden, .{ .buffer = normed.buffer, .offset = normed.offset, .rows = m * c.streams, .width = c.hidden, .kind = .bf16 });
++            const input: T = .{ .buffer = streams.buffer, .offset = streams.offset, .rows = m, .width = c.wide(), .kind = .bf16 };
++            const ones = try sc.take(m, c.streams, .bf16);
++            const unit = try d.a.alloc(u16, m * c.streams);
++            defer d.a.free(unit);
++            @memset(unit, host.bf16(1));
++            try d.e.backend.write(ones.buffer, ones.offset, std.mem.sliceAsBytes(unit));
++            try d.e.gpu.writeback(input, embedded, ones, input);
++            var m_head: Head = .{ .o = &o, .d = d, .input = input, .keep_rows = keep_rows[0..m] };
++            var ls: [1]graph.Layer = undefined;
++            const geometry = try graph.geometry(c, try graph.layers(c, &ls));
++            _ = try graph.forward(&m_head, geometry, &batch, tokens);
++            const h = o.hidden orelse return error.Qwen4ResidualMissing;
++            for (batch_lanes, 0..) |lane, bi| {
++                try d.e.backend.copy(lane.last, d.laneLastOffset(lane), h.buffer, h.offset + bi * width, width);
++            }
++            try d.e.gpu.submit();
++            for (batch_lanes) |lane| try lane.state.keep(1);
++        }
++        /// The routed MLP of the head's kept rows: CUDA batched MTP experts or host fallback.
++        fn experts(d: *Self, o: *Ops, x: T, keep_rows: ?[]const usize) !T {
+             const c = &d.c;
+             const l = d.head.layer;
+             const y = try d.arena().take(x.rows, c.hidden, .bf16);
+             try d.e.backend.zero(y.buffer, y.offset, try y.bytes());
++            if (keep_rows) |kr| {
++                if (d.head.experts.len == 0) {
++                    if (comptime @hasDecl(G, "mtpExpertsForward")) {
++                        const row_b = c.hidden * 2;
++                        const px = if (kr.len == x.rows) x else blk_pk: {
++                            const buf = try d.arena().take(kr.len, c.hidden, .bf16);
++                            if (comptime use_static) {
++                                if (d.static_ok and x.rows <= 32 and kr.len <= 16) {
++                                    try d.e.gpu.indexedCopyBf16(x.buffer.ptr + x.offset, buf.buffer.ptr + buf.offset, d.d_keep_rows.?.ptr, d.d_seq_rows.?.ptr, kr.len, c.hidden);
++                                    break :blk_pk buf;
++                                }
++                            }
++                            for (kr, 0..) |ri, i| {
++                                try d.e.backend.copy(buf.buffer, buf.offset + i * row_b, x.buffer, x.offset + ri * row_b, row_b);
++                            }
++                            break :blk_pk buf;
++                        };
++                        const logits = try o.project(l.router.?, px);
++                        const gate = try o.project(l.shared_router.?, px);
++                        const dense = l.dense.?;
++                        const shared = try o.project(dense.down, try o.swiglu(try o.project(dense.gate, px), try o.project(dense.up, px)));
++                        const picks = try d.arena().take(kr.len, c.top_k, .i32);
++                        const weights = try d.arena().take(kr.len, c.top_k, .bf16);
++                        if (kr.len == x.rows) {
++                            try d.e.gpu.mtpExpertsForward(px, logits, gate, shared, picks, weights, y);
++                        } else {
++                            const py = try d.arena().take(kr.len, c.hidden, .bf16);
++                            try d.e.gpu.mtpExpertsForward(px, logits, gate, shared, picks, weights, py);
++                            if (comptime use_static) {
++                                if (d.static_ok and x.rows <= 32 and kr.len <= 16) {
++                                    try d.e.gpu.indexedCopyBf16(py.buffer.ptr + py.offset, y.buffer.ptr + y.offset, d.d_seq_rows.?.ptr, d.d_keep_rows.?.ptr, kr.len, c.hidden);
++                                    return y;
++                                }
++                            }
++                            for (kr, 0..) |ri, i| {
++                                try d.e.backend.copy(y.buffer, y.offset + ri * row_b, py.buffer, py.offset + i * row_b, row_b);
++                            }
++                        }
++                        return y;
++                    }
++                    return error.Qwen4RoutedLayer;
++                }
++            }
+             const last = try x.row(x.rows - 1);
+             const logits = try o.project(l.router.?, last);
+             const gate = try o.project(l.shared_router.?, last);
+             const dense = l.dense.?;
+             const shared = try o.project(dense.down, try o.swiglu(try o.project(dense.gate, last), try o.project(dense.up, last)));
++            if (d.head.experts.len == 0) {
++                if (comptime @hasDecl(G, "mtpExpertsForward")) {
++                    const picks = try d.arena().take(1, c.top_k, .i32);
++                    const weights = try d.arena().take(1, c.top_k, .bf16);
++                    const y_last = try y.row(x.rows - 1);
++                    try d.e.gpu.mtpExpertsForward(last, logits, gate, shared, picks, weights, y_last);
++                    return y;
++                }
++                return error.Qwen4RoutedLayer;
++            }
+             try d.e.gpu.submit();
+             const scores = try d.a.alloc(u16, c.experts);
+             defer d.a.free(scores);
+@@ -354,6 +1341,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+             o: *Ops,
+             d: *Self,
+             input: Ops.Tensor,
++            keep_rows: ?[]const usize = null,
+             pub fn embed(m: *Head, _: []const u32, _: usize, _: usize) !Ops.Tensor {
+                 m.o.hidden = m.input;
+                 m.o.layer_mark = m.o.scratch.used;
+@@ -393,7 +1381,7 @@ pub fn Drafter(comptime E: type, comptime A: type, comptime L: type) type {
+                 return m.o.swiglu(gate, up);
+             }
+             pub fn routed(m: *Head, _: usize, x: Ops.Tensor) !Ops.Tensor {
+-                return m.d.experts(m.o, x);
++                return m.d.experts(m.o, x, m.keep_rows);
+             }
+             pub fn head(_: *Head, x: Ops.Tensor) !Ops.Tensor {
+                 return x;

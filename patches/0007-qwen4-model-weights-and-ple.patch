@@ -1,0 +1,251 @@
+# Qwen4 model config, weight metadata, HC layout, and BF16 PLE disk rows
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Updates Qwen4 model/weight structures, device weight handles, HC layout alignment, and disk-offloadable BF16 PLE row streaming.
+# Files (6): zig/src/families/qwen4/model.zig, zig/src/families/qwen4/weights.zig, zig/src/families/qwen4/device_weights.zig, zig/src/families/qwen4/hc_layout.zig, zig/src/families/qwen4/cuda_ple.zig, zig/src/families/qwen4/ple_rows.zig
+
+diff --git a/zig/src/families/qwen4/cuda_ple.zig b/zig/src/families/qwen4/cuda_ple.zig
+index b3569a5f..99c735b4 100644
+--- a/zig/src/families/qwen4/cuda_ple.zig
++++ b/zig/src/families/qwen4/cuda_ple.zig
+@@ -47,9 +47,9 @@ pub fn Kernels(comptime cuda: type) type {
+             const wide = c.wide();
+             const functions = if (control == .production) k.f else (k.controls orelse return error.Qwen4PleControls)[(@backingInt(control) - 1) * 2 ..][0..2].*;
+             const tail_rows = (c.ple_conv - 1) * c.ngram;
+-            if (rows == 0 or rows > 128 or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
++            if (rows == 0 or rows > 1024 or rows * wide > std.math.maxInt(c_int) or tail_stride % 16 != 0) return error.Qwen4PleGeometry;
+             const tail = try std.math.mul(usize, tail_rows, wide * 2);
+-            const kept = try std.math.add(usize, try std.math.mul(usize, rows - 1, tail_stride), tail);
++            const kept = if (tail_stride == 0) tail else try std.math.add(usize, try std.math.mul(usize, rows - 1, tail_stride), tail);
+             const needs = [_]usize{ rows * (wide + c.hidden) * 2, rows * wide * 2, wide * 4, wide * 4, wide * 4, rows * wide * 2, rows * wide * 2, rows * c.streams * 4, wide * c.ple_conv * 4, tail, tail + rows * wide * 2, kept };
+             if (b.stream.d != k.module.d) return error.Qwen4PleContext;
+             var pointers: [12]u64 = undefined;
+@@ -84,7 +84,11 @@ pub fn Kernels(comptime cuda: type) type {
+             try cuda.launch.launch(functions[1], .{ .grid = .{ .x = @intCast(rows), .y = @intCast((wide + 511) / 512) }, .block = .{ .x = 512 } }, b.stream, &a);
+             try b.copy(v[10].buffer.*, v[10].offset, v[9].buffer.*, v[9].offset, tail);
+             try b.copy(v[10].buffer.*, v[10].offset + tail, v[6].buffer.*, v[6].offset, rows * wide * 2);
+-            for (0..rows) |r| try b.copy(v[11].buffer.*, v[11].offset + r * tail_stride, v[10].buffer.*, v[10].offset + (r + 1) * wide * 2, tail);
++            if (tail_stride == 0) {
++                try b.copy(v[11].buffer.*, v[11].offset, v[10].buffer.*, v[10].offset + rows * wide * 2, tail);
++            } else {
++                for (0..rows) |r| try b.copy(v[11].buffer.*, v[11].offset + r * tail_stride, v[10].buffer.*, v[10].offset + (r + 1) * wide * 2, tail);
++            }
+         }
+     };
+ }
+diff --git a/zig/src/families/qwen4/device_weights.zig b/zig/src/families/qwen4/device_weights.zig
+index 89d114a4..69624f27 100644
+--- a/zig/src/families/qwen4/device_weights.zig
++++ b/zig/src/families/qwen4/device_weights.zig
+@@ -57,6 +57,12 @@ pub fn Placed(comptime B: type) type {
+         dry: bool = true,
+         input: embed.Held(B) = .{},
+         embedding_bytes: embed.Bytes = .{},
++        ple_cached_name: ?[]const u8 = null,
++        ple_shards: [256]?st.Tensor = @splat(null),
++        ple_shard_count: usize = 0,
++        ple_shard_rows: usize = 0,
++        ple_scale: f32 = 1.0,
++        ple_is_bf16: bool = false,
+         /// The text model, or the MTP draft head (whose tensors plain decoding never places).
+         pub const Part = enum { model, mtp };
+         fn walk(self: *Self, part: Part, problem: *cfg.Problem) !void {
+@@ -245,8 +251,45 @@ pub fn Placed(comptime B: type) type {
+         fn packedTable(self: *Self, name: []const u8) bool {
+             return self.c.experts > 0 and std.mem.endsWith(u8, name, ".ngram_embedding");
+         }
++        fn ensurePleCache(self: *Self, name: []const u8) !void {
++            if (self.ple_cached_name) |cn| {
++                if (std.mem.eql(u8, cn, name)) return;
++            }
++            const first = try self.tensor(name, "shard_0.weight");
++            if (first.rank != 2 or first.shape[0] == 0 or self.c.ngram_parts == 0 or self.c.ngram_parts > self.ple_shards.len) {
++                return error.Qwen4MoeTableShardShape;
++            }
++            self.ple_shards[0] = first;
++            for (1..self.c.ngram_parts) |sid| {
++                var buf: [96]u8 = undefined;
++                self.ple_shards[sid] = try self.tensor(name, try std.fmt.bufPrint(&buf, "shard_{d}.weight", .{sid}));
++            }
++            if (self.reader.stats.packed_ple == .bf16) {
++                if (first.dtype != .bf16) return error.Qwen4MoeTableShardShape;
++                self.ple_is_bf16 = true;
++                self.ple_scale = 1.0;
++            } else {
++                if (first.dtype != .f8_e4m3) return error.Qwen4MoeTableShardShape;
++                const scale = scalar(try self.tensor(name, "weight_scale"), 0);
++                if (!std.math.isFinite(scale) or scale <= 0) return error.Qwen4ScaleStorage;
++                self.ple_is_bf16 = false;
++                self.ple_scale = scale;
++            }
++            self.ple_shard_count = self.c.ngram_parts;
++            self.ple_shard_rows = first.shape[0];
++            self.ple_cached_name = name;
++        }
+         /// Row `id` of a packed table: its shard and the row's stored bytes there.
+         fn packedRow(self: *Self, name: []const u8, id: usize, len: usize) !struct { part: st.Tensor, row: []const u8 } {
++            if (self.reader.stats.packed_ple != .exl3 and self.c.ngram_parts > 0 and self.c.ngram_parts <= self.ple_shards.len) {
++                try self.ensurePleCache(name);
++                const first = self.ple_shards[0].?;
++                if (first.shape[1] != len) return error.Qwen4MoeTableShardShape;
++                const shard_id = id / self.ple_shard_rows;
++                if (shard_id >= self.ple_shard_count) return error.Qwen4LookupShape;
++                const part = self.ple_shards[shard_id].?;
++                return .{ .part = part, .row = try shardRow(first, part, id, len) };
++            }
+             const first = try self.tensor(name, "shard_0.weight");
+             const shard_id = try packedShard(first, id, len, self.c.ngram_parts);
+             var buf: [96]u8 = undefined;
+@@ -276,6 +319,14 @@ pub fn Placed(comptime B: type) type {
+             try @import("core").exl3_ngram.decode8(row, bias, &decoded);
+             for (out, decoded) |*v, h| v.* = quant.convert.bf16(@floatCast(h));
+         }
++        pub const PackedDecode = struct { is_bf16: bool, scale: f32 };
++        pub fn packedDecodeInfo(self: *Self, name: []const u8) !?PackedDecode {
++            if (!self.packedTable(name)) return null;
++            if (self.reader.stats.packed_ple == .exl3) return null;
++            if (self.c.ngram_parts == 0 or self.c.ngram_parts > self.ple_shards.len) return null;
++            try self.ensurePleCache(name);
++            return .{ .is_bf16 = self.ple_is_bf16, .scale = self.ple_scale };
++        }
+         /// The stored bytes `lookup` reads for row `id` where they are one range (packed shards, BF16, FP8); else null.
+         pub fn rowBytes(self: *Self, name: []const u8, id: usize, len: usize, problem: *cfg.Problem) !?[]const u8 {
+             if (self.packedTable(name)) {
+@@ -360,6 +411,18 @@ pub fn Placed(comptime B: type) type {
+             try self.backend.drain();
+             self.drop();
+         }
++        pub fn releaseBufferPtr(self: *Self, ptr: u64) usize {
++            if (ptr == 0 or ptr == self.dummy.ptr) return 0;
++            for (self.allocations.items, 0..) |buf, i| {
++                if (buf.ptr == ptr) {
++                    const n = buf.len;
++                    self.backend.release(buf);
++                    _ = self.allocations.swapRemove(i);
++                    return n;
++                }
++            }
++            return 0;
++        }
+         /// Only an owner that has proved completion, or has queued no work, may release the borrowed views.
+         pub fn deinitDrained(self: *Self) void {
+             self.drop();
+diff --git a/zig/src/families/qwen4/hc_layout.zig b/zig/src/families/qwen4/hc_layout.zig
+index 26c99ef3..22a5db3c 100644
+--- a/zig/src/families/qwen4/hc_layout.zig
++++ b/zig/src/families/qwen4/hc_layout.zig
+@@ -6,13 +6,13 @@ pub const Geometry = struct {
+     hidden: usize,
+     streams: usize,
+     pub fn validate(g: Geometry) !void {
+-        if (g.hidden == 0 or g.hidden % 256 != 0 or g.streams < 2 or g.streams > 8 or g.hidden > std.math.maxInt(i32) / (128 * g.streams)) return error.Qwen4HcGeometry;
++        if (g.hidden == 0 or g.hidden % 256 != 0 or g.streams < 2 or g.streams > 8 or g.hidden > std.math.maxInt(i32) / (1024 * g.streams)) return error.Qwen4HcGeometry;
+     }
+ };
+ pub const Call = struct { rows: usize, width: usize = 0, eps: f32 = 1e-6 };
+ pub fn sizes(g: Geometry, p: Call, op: Op) ![4]usize {
+     try g.validate();
+-    if (p.rows == 0 or p.rows > 128 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
++    if (p.rows == 0 or p.rows > 1024 or !std.math.isFinite(p.eps) or p.eps <= 0) return error.Qwen4HcShape;
+     const wide = try std.math.mul(usize, p.rows, try std.math.mul(usize, g.hidden, g.streams));
+     const x = try std.math.mul(usize, wide, 2);
+     const sums = try std.math.mul(usize, wide / 256, 4);
+diff --git a/zig/src/families/qwen4/model.zig b/zig/src/families/qwen4/model.zig
+index 66db44b2..472614ad 100644
+--- a/zig/src/families/qwen4/model.zig
++++ b/zig/src/families/qwen4/model.zig
+@@ -87,11 +87,14 @@ pub fn Model(comptime B: type) type {
+             var l: Loader = .{ .a = arena.allocator(), .w = w, .p = p };
+             const c = w.c;
+             const stem = "mtp.layers.0";
+-            const experts = try l.a.alloc(Expert, c.experts);
+-            for (experts, 0..) |*e, i| e.* = .{
+-                .gate = try l.matrix(try l.name(stem ++ ".mlp.experts.gate_up_proj.{d}", .{i}), "gate", c.intermediate, c.hidden),
+-                .up = try l.matrix(try l.name(stem ++ ".mlp.experts.gate_up_proj.{d}", .{i}), "up", c.intermediate, c.hidden),
+-                .down = try l.matrix(try l.name(stem ++ ".mlp.experts.down_proj.{d}", .{i}), "", c.hidden, c.intermediate),
++            const experts: []const Expert = if (c.quant.mode == .exl3) &.{} else blk: {
++                const list = try l.a.alloc(Expert, c.experts);
++                for (list, 0..) |*e, i| e.* = .{
++                    .gate = try l.matrix(try l.name(stem ++ ".mlp.experts.gate_up_proj.{d}", .{i}), "gate", c.intermediate, c.hidden),
++                    .up = try l.matrix(try l.name(stem ++ ".mlp.experts.gate_up_proj.{d}", .{i}), "up", c.intermediate, c.hidden),
++                    .down = try l.matrix(try l.name(stem ++ ".mlp.experts.down_proj.{d}", .{i}), "", c.hidden, c.intermediate),
++                };
++                break :blk list;
+             };
+             const t = try w.reader.get("mtp.pre_fc_norm_embedding.weight");
+             const norm = try l.a.alloc(f32, c.hidden);
+diff --git a/zig/src/families/qwen4/ple_rows.zig b/zig/src/families/qwen4/ple_rows.zig
+index 682f5fb1..99373769 100644
+--- a/zig/src/families/qwen4/ple_rows.zig
++++ b/zig/src/families/qwen4/ple_rows.zig
+@@ -23,6 +23,45 @@ pub fn stage(a: std.mem.Allocator, weights: anytype, table: []const u8, policy:
+     }
+ }
+ 
++pub fn collectAhead(a: std.mem.Allocator, weights: anytype, table: []const u8, policy: ngram.View, eos: u32, history: []const u32, tokens: []const u32, width: usize, problem: anytype, pages: *mapped.Ahead) !void {
++    if (!@hasDecl(@TypeOf(weights.*), "rowBytes")) return;
++    const heads = (policy.ngram - 1) * policy.heads_per_ngram;
++    var ids_stack: [64]usize = undefined;
++    var tail_stack: [16]u32 = undefined;
++    const ids = if (heads <= ids_stack.len) ids_stack[0..heads] else try a.alloc(usize, heads);
++    defer if (heads > ids_stack.len) a.free(ids);
++    const tail_len = policy.ngram - 1;
++    const tail = if (tail_len <= tail_stack.len) tail_stack[0..tail_len] else try a.alloc(u32, tail_len);
++    defer if (tail_len > tail_stack.len) a.free(tail);
++    seed(tail, eos, history);
++    for (tokens) |token| {
++        try policy.step(tail, token, ids);
++        for (ids) |id| if (try weights.rowBytes(table, id, width, problem)) |bytes| try pages.add(a, bytes);
++    }
++}
++
++pub fn stageNoAdvise(a: std.mem.Allocator, weights: anytype, table: []const u8, policy: ngram.View, eos: u32, history: []const u32, tokens: []const u32, width: usize, problem: anytype, sink: anytype) !void {
++    const heads = (policy.ngram - 1) * policy.heads_per_ngram;
++    var ids_stack: [64]usize = undefined;
++    var tail_stack: [16]u32 = undefined;
++    var row_stack: [512]u16 = undefined;
++    const ids = if (heads <= ids_stack.len) ids_stack[0..heads] else try a.alloc(usize, heads);
++    defer if (heads > ids_stack.len) a.free(ids);
++    const tail_len = policy.ngram - 1;
++    const tail = if (tail_len <= tail_stack.len) tail_stack[0..tail_len] else try a.alloc(u32, tail_len);
++    defer if (tail_len > tail_stack.len) a.free(tail);
++    seed(tail, eos, history);
++    const row = if (width <= row_stack.len) row_stack[0..width] else try a.alloc(u16, width);
++    defer if (width > row_stack.len) a.free(row);
++    for (tokens, 0..) |token, r| {
++        try policy.step(tail, token, ids);
++        for (ids, 0..) |id, j| {
++            try weights.lookup(table, id, row, problem);
++            try sink.put(r, j, row);
++        }
++    }
++}
++
+ /// The n-gram tail before the window: `history`'s last tokens, end-of-sequence before them.
+ fn seed(tail: []u32, eos: u32, history: []const u32) void {
+     @memset(tail, eos);
+diff --git a/zig/src/families/qwen4/weights.zig b/zig/src/families/qwen4/weights.zig
+index 5c4f5cf7..299db63f 100644
+--- a/zig/src/families/qwen4/weights.zig
++++ b/zig/src/families/qwen4/weights.zig
+@@ -101,9 +101,14 @@ pub fn walkMtp(c: *const cfg.Config, sink: anytype, p: *cfg.Problem) !void {
+     try w.proj(layer, "mlp.gate", c.experts, c.hidden);
+     try w.proj(layer, "mlp.shared_expert_gate", 1, c.hidden);
+     try w.shared(layer);
+-    // Fused per-expert stacks: rows [0, I) of gate_up are an expert's gate, [I, 2I) its up projection.
+-    try w.raw(layer, "mlp.experts.gate_up_proj", .expert_stack, &.{ c.experts, 2 * c.intermediate, c.hidden });
+-    try w.raw(layer, "mlp.experts.down_proj", .expert_stack, &.{ c.experts, c.hidden, c.intermediate });
++    // EXL3 checkpoints store MTP routed experts in the same per-expert trellis format as trunk layers.
++    if (c.quant.mode == .exl3) {
++        try w.exl3Experts(layer);
++    } else {
++        // Fused per-expert stacks: rows [0, I) of gate_up are an expert's gate, [I, 2I) its up projection.
++        try w.raw(layer, "mlp.experts.gate_up_proj", .expert_stack, &.{ c.experts, 2 * c.intermediate, c.hidden });
++        try w.raw(layer, "mlp.experts.down_proj", .expert_stack, &.{ c.experts, c.hidden, c.intermediate });
++    }
+ }
+ /// The MTP head's headers in their stored formats; the first missing or different tensor names itself.
+ pub fn admitMtp(a: std.mem.Allocator, c: *const cfg.Config, map: st.Header, p: *cfg.Problem) !void {

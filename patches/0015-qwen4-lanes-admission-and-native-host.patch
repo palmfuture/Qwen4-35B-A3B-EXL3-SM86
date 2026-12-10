@@ -1,0 +1,715 @@
+# Lanes adapter, kv_pool reclaim, admission control, and native HTTP host
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Connects Paged+Vision Prefix Cache, ThaiGuardV2.2, kv_pool reclaim, admission sizing, and --vision/--prompt-cache-gib into the native server host.
+# Files (3): zig/src/families/qwen4/lanes_adapter.zig, zig/src/families/qwen4/native_admission.zig, zig/src/families/qwen4/native_host.zig
+
+diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
+index d58eddc9..2c86d8ce 100644
+--- a/zig/src/families/qwen4/lanes_adapter.zig
++++ b/zig/src/families/qwen4/lanes_adapter.zig
+@@ -7,13 +7,24 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+     return struct {
+         const Self = @This();
+         pub const Stream = L.Stream;
++        pub const Engine = E;
+         pub const Snap = @import("snapshot.zig").Snapshot(B);
+         pub const VisionHook = struct {
+             ctx: *anyopaque,
+             encode: *const fn (ctx: *anyopaque, s: *L.Stream, slot_idx: usize) anyerror!E.State.Vision,
+             release: *const fn (ctx: *anyopaque, slot_idx: usize) void,
+         };
+-        pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
++        const TG = @import("thai_guard.zig");
++        pub const Lane = struct {
++            stream: ?*L.Stream = null,
++            slot: ?*E.Slot = null,
++            filled: usize = 0,
++            handle: u64 = 0,
++            value: ?u32 = null,
++            tg_state: TG.StreamState = .{},
++            tg_pending: [32]TG.StreamState = undefined,
++            tg_pending_len: usize = 0,
++        };
+         a: std.mem.Allocator,
+         e: *E,
+         d: *D,
+@@ -82,30 +93,93 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
+             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
+             for (l.lanes) |*lane| if (lane.stream == null) {
+-                const slot = try l.e.lease();
++                const paged_active = if (comptime @hasDecl(E.Gpu, "hasPagedKv")) l.e.gpu.hasPagedKv() else false;
++                var pref_idx_rank: ?usize = null;
++                var shared_full_pages: usize = 0;
++                var all_images_end: usize = 0;
++                for (s.images) |img| {
++                    const ie = @as(usize, img.at) + img.tokens;
++                    if (ie > all_images_end) all_images_end = ie;
++                }
++                if (comptime @hasDecl(E.Gpu, "PagedSnap")) {
++                    if (paged_active) if (s.reuse.saved) |ptr| {
++                        const psnap: *const E.Gpu.PagedSnap = @ptrCast(@alignCast(ptr));
++                        pref_idx_rank = psnap.idx_rank;
++                        shared_full_pages = psnap.full_pages;
++                    };
++                }
++                const slot = if (comptime @hasDecl(E, "leaseForHint"))
++                    try l.e.leaseForHint(s.prompt_len, s.max_new, pref_idx_rank, shared_full_pages)
++                else if (comptime @hasDecl(E, "leaseFor"))
++                    try l.e.leaseFor(s.prompt_len, s.max_new)
++                else
++                    try l.e.lease();
+                 const slot_idx = (@intFromPtr(slot) - @intFromPtr(l.e.slots.ptr)) / @sizeOf(E.Slot);
+-                if (s.images.len > 0) {
++                lane.* = .{ .stream = s, .slot = slot };
++                if (comptime @hasDecl(D, "hasThaiGuard")) {
++                    if (l.d.thai_guard) |*tg| lane.tg_state = tg.initStream(s.prompt());
++                }
++                var restored_ok = false;
++                if (s.images.len == 0 or paged_active) if (s.reuse.saved) |ptr| {
++                    if (comptime @hasDecl(E.Gpu, "hasPagedKv") and @hasDecl(E.Gpu, "restorePagedSnap")) {
++                        if (paged_active) {
++                            l.restorePaged(lane, ptr) catch |err| {
++                                if (!l.e.healthy()) return err;
++                                s.reuse_failed = true;
++                                s.reuse_error = err;
++                                try slot.state.reset();
++                                slot.has_logits = false;
++                            };
++                            if (!s.reuse_failed) restored_ok = true;
++                        } else if (s.images.len == 0) {
++                            const snap: *Snap = @ptrCast(@alignCast(ptr));
++                            l.restore(lane, snap) catch |err| {
++                                if (!l.e.healthy()) return err;
++                                s.reuse_failed = true;
++                                s.reuse_error = err;
++                                try slot.state.reset();
++                                slot.has_logits = false;
++                            };
++                            if (!s.reuse_failed) restored_ok = true;
++                        }
++                    } else if (s.images.len == 0) {
++                        const snap: *Snap = @ptrCast(@alignCast(ptr));
++                        l.restore(lane, snap) catch |err| {
++                            if (!l.e.healthy()) return err;
++                            s.reuse_failed = true;
++                            s.reuse_error = err;
++                            try slot.state.reset();
++                            slot.has_logits = false;
++                        };
++                        if (!s.reuse_failed) restored_ok = true;
++                    }
++                };
++                if (s.images.len > 0 and (!restored_ok or slot.state.pos < all_images_end)) {
+                     const vh = l.vision.?;
++                    if (!restored_ok) s.reuse.saved = null;
+                     slot.state.vision = vh.encode(vh.ctx, s, slot_idx) catch |err| {
+                         l.e.release(slot) catch {};
++                        lane.* = .{};
+                         return err;
+                     };
++                    if (comptime @hasDecl(E.Gpu, "uploadVisionRope3")) {
++                        if (slot.state.vision) |vis| {
++                            if (slot.state.tp_slot_idx) |sid| {
++                                l.e.gpu.uploadVisionRope3(sid, vis.pos3, vis.frame_end, vis.delta) catch |err| {
++                                    vh.release(vh.ctx, slot_idx);
++                                    l.e.release(slot) catch {};
++                                    lane.* = .{};
++                                    return err;
++                                };
++                            }
++                        }
++                    }
+                 }
+-                lane.* = .{ .stream = s, .slot = slot };
+-                if (s.images.len == 0) if (s.reuse.saved) |ptr| {
+-                    const snap: *Snap = @ptrCast(@alignCast(ptr));
+-                    l.restore(lane, snap) catch |err| {
+-                        if (!l.e.healthy()) return err;
+-                        s.reuse_failed = true;
+-                        s.reuse_error = err;
+-                        try slot.state.reset();
+-                        slot.has_logits = false;
+-                    };
+-                };
+                 lane.filled = slot.state.pos;
+                 s.cached = @intCast(lane.filled);
+-                // Target snapshots carry no MTP rows; this reply uses the same target's plain decoder.
+-                if (l.mtp_attached and s.drafts and s.cached > 0) {
++                // When the entire prompt is cached (0 new prompt rows), MTP has no target tap to seed from;
++                // when cached < prompt_len (multi-turn delta prefill), MTP starts at shift = s.cached and stays active.
++                if (l.mtp_attached and s.drafts and (s.cached >= s.prompt_len or (!paged_active and s.cached > 0))) {
+                     s.drafts = false;
+                     std.log.info("Qwen4: MTP state is not cached; decoding this resumed reply without drafts (cached={d})", .{s.cached});
+                 }
+@@ -114,6 +188,27 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             };
+             return error.Qwen4NoStreamSlot;
+         }
++        pub fn restorePaged(l: *Self, lane: *Lane, saved: *anyopaque) !void {
++            if (comptime !(@hasDecl(E.Gpu, "PagedSnap") and @hasDecl(E.Gpu, "restorePagedSnap"))) return error.Qwen4SnapshotPhase;
++            const slot = lane.slot.?;
++            const s = lane.stream.?;
++            const snap: *const E.Gpu.PagedSnap = @ptrCast(@alignCast(saved));
++            if (!std.mem.eql(u8, &snap.key, &l.key)) return error.Qwen4SnapshotKey;
++            if (slot.state.phase != .ready and slot.state.phase != .empty) return error.Qwen4SnapshotPhase;
++            if ((snap.at == s.prompt_len and !snap.last_valid) or snap.at != s.reuse.at or snap.at > s.prompt_len or !std.mem.eql(u32, snap.tokens, s.prompt()[0..snap.at])) return error.Qwen4SnapshotPrefix;
++            const sid = slot.state.tp_slot_idx orelse return error.Qwen4SnapshotPhase;
++            const lptr: ?u64 = if (snap.last_valid) slot.last.ptr else null;
++            try l.e.gpu.restorePagedSnap(sid, snap, slot.state.buffer.ptr, slot.state.layout.state_bytes, lptr, l.e.c.vocab);
++            @memcpy(slot.state.tokens[0..snap.at], snap.tokens);
++            slot.state.cur_slot = 0;
++            slot.state.row_base = 1;
++            slot.state.pos = snap.at;
++            slot.state.base_pos = snap.at;
++            slot.state.rows = 0;
++            slot.state.base_valid = false;
++            slot.state.phase = .ready;
++            slot.has_logits = snap.last_valid;
++        }
+         pub fn restore(l: *Self, lane: *Lane, snap: *Snap) !void {
+             const slot = lane.slot.?;
+             const s = lane.stream.?;
+@@ -150,7 +245,9 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 end = @min(end, cut);
+                 break;
+             };
+-            if (s.images.len == 0) for (s.reuse.marks) |cut| if (cut > lane.filled) {
++            const paged_active = if (comptime @hasDecl(E.Gpu, "hasPagedKv")) l.e.gpu.hasPagedKv() else false;
++            const vis_end: usize = if (lane.slot.?.state.vision) |vis| vis.frame_end else 0;
++            if (s.images.len == 0 or paged_active) for (s.reuse.marks) |cut| if (cut > lane.filled and cut >= vis_end) {
+                 end = @min(end, cut);
+                 break;
+             };
+@@ -166,7 +263,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             if (comptime E.Gpu.kind == .metal) L.prefill_widths.completed(l.a, s, end - lane.filled);
+             lane.filled = end;
+             s.fill_at.store(@intCast(end), .release);
+-            for (s.reuse.marks) |cut| if (cut == end) {
++            if (s.images.len == 0 or (paged_active and end >= vis_end)) for (s.reuse.marks) |cut| if (cut == end) {
+                 if (s.reuse.hook) |hook| hook.at(hook.ptr, s, @intCast(end));
+                 break;
+             };
+@@ -206,6 +303,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+             try l.e.scratch.rewind(0);
+             const x = try l.e.scratch.take(1, l.e.c.vocab, .bf16);
+             try l.e.backend.copy(x.buffer, x.offset, slot.last, 0, try x.bytes());
++            if (comptime @hasDecl(D, "applyThaiGuard")) {
++                if (l.d.thai_guard) |*tg| {
++                    if (s.prompt_len > 0) {
++                        const m = tg.step(&lane.tg_state, s.prompt()[s.prompt_len - 1]);
++                        if (m != 0) try l.d.applyThaiGuard(x, &.{m});
++                    }
++                }
++            }
+             try l.d.draw(x, l.outputOffset(lane), &.{pos}, s.sampling, bits);
+             try l.e.gpu.submit();
+             return handle;
+@@ -228,8 +333,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 l.pens.clear();
+                 try l.pens.stageOne(l.a, s, lane.slot.?.state.pos, value, 0);
+             }
++            var tg_mask: u8 = 0;
++            if (comptime @hasDecl(D, "applyThaiGuard")) {
++                if (l.d.thai_guard) |*tg| {
++                    tg_mask = tg.step(&lane.tg_state, value);
++                }
++            }
+             if (comptime @hasField(D, "output")) {
+-                if (isGreedy(lane.stream.?.sampling) and l.pens.len() == 0 and l.e.canFusedArgmax()) {
++                if (isGreedy(lane.stream.?.sampling) and l.pens.len() == 0 and tg_mask == 0 and l.e.canFusedArgmax()) {
+                     try @import("draw_inputs.zig").check(l.e.c.vocab, &.{pos}, lane.stream.?.sampling, &.{});
+                     try l.e.forwardGreedy(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, l.d.output, l.outputOffset(lane), &problem);
+                     try l.e.keep(lane.slot.?, 1);
+@@ -240,12 +351,14 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 l: *Self,
+                 lane: *Lane,
+                 position: u64,
++                tg_mask: u8,
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                     if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
++                    if (comptime @hasDecl(D, "applyThaiGuard")) if (c.tg_mask != 0) try c.l.d.applyThaiGuard(x, &.{c.tg_mask});
+                     try c.l.d.draw(x, c.l.outputOffset(c.lane), &.{c.position}, c.lane.stream.?.sampling, &.{});
+                 }
+             };
+-            try l.e.forwardMode(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, true, Draw{ .l = l, .lane = lane, .position = pos }, &problem);
++            try l.e.forwardMode(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, true, Draw{ .l = l, .lane = lane, .position = pos, .tg_mask = tg_mask }, &problem);
+             try l.e.keep(lane.slot.?, 1);
+             return handle;
+         }
+@@ -267,8 +380,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+         fn verify(p: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
+             const l = self(p);
+             if (windows.len == 0 or windows.len != out.len or windows.len > l.lanes.len) return error.Qwen4VerifyShape;
+-            var segments: [128]E.Segment = undefined;
+-            var tokens: [128]u32 = undefined;
++            var segments: [1024]E.Segment = undefined;
++            var tokens: [1024]u32 = undefined;
+             var count: usize = 0;
+             for (windows, out, 0..) |w, result, i| {
+                 const lane = try l.find(w.stream);
+@@ -300,11 +413,67 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                     pen_off += w.rows();
+                 }
+             }
++            // A lone fully accepted window needs no keep callback; settle it before reusing its saved row frames.
++            for (segments[0..windows.len], windows) |seg, w| if (seg.state.phase == .verified) {
++                const settled_rows = seg.state.rows;
++                try l.e.keep((try l.e.slotOf(seg.state)), settled_rows);
++                if (comptime @hasDecl(D, "applyThaiGuard")) {
++                    const lane = try l.find(w.stream);
++                    if (settled_rows > 0 and settled_rows <= lane.tg_pending_len) {
++                        lane.tg_state = lane.tg_pending[settled_rows - 1];
++                    }
++                    lane.tg_pending_len = 0;
++                }
++            };
++            var tg_masks: [1024]u8 = undefined;
++            var any_tg = false;
++            if (comptime @hasDecl(D, "applyThaiGuard")) {
++                if (l.d.thai_guard) |*tg| {
++                    var tg_off: usize = 0;
++                    for (windows) |w| {
++                        const lane = try l.find(w.stream);
++                        const nr = w.rows();
++                        var st = lane.tg_state;
++                        const m0 = tg.step(&st, w.pending);
++                        tg_masks[tg_off] = m0;
++                        if (m0 != 0) any_tg = true;
++                        if (nr <= lane.tg_pending.len) lane.tg_pending[0] = st;
++                        for (w.tokens, 0..) |tok, ri| {
++                            const mr = tg.step(&st, tok);
++                            tg_masks[tg_off + 1 + ri] = mr;
++                            if (mr != 0) any_tg = true;
++                            if (1 + ri < lane.tg_pending.len) lane.tg_pending[1 + ri] = st;
++                        }
++                        lane.tg_pending_len = @min(nr, lane.tg_pending.len);
++                        tg_off += nr;
++                    }
++                }
++            }
+             const Draw = struct {
+                 l: *Self,
+                 windows: []const be.Window,
++                tg_masks: []const u8,
+                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                     if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
++                    if (comptime @hasDecl(D, "applyThaiGuard")) if (c.tg_masks.len > 0) try c.l.d.applyThaiGuard(x, c.tg_masks);
++                    if (c.windows.len > 1) {
++                        var all_pos: [1024]u64 = undefined;
++                        var total: usize = 0;
++                        var can_batch = true;
++                        for (c.windows) |w| {
++                            const nr = w.rows();
++                            if (!isGreedy(w.stream.sampling) or w.masks.len != 0 or nr > all_pos.len - total) {
++                                can_batch = false;
++                                break;
++                            }
++                            @memcpy(all_pos[total..][0..nr], w.positions);
++                            total += nr;
++                        }
++                        if (can_batch) {
++                            try c.l.d.draw(try x.subRows(0, total), 0, all_pos[0..total], null, &.{});
++                            return;
++                        }
++                    }
+                     var off: usize = 0;
+                     for (c.windows) |w| {
+                         try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
+@@ -312,12 +481,10 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                     }
+                 }
+             };
+-            // A lone fully accepted window needs no keep callback; settle it before reusing its saved row frames.
+-            for (segments[0..windows.len]) |seg| if (seg.state.phase == .verified) try l.e.keep((try l.e.slotOf(seg.state)), seg.state.rows);
+             var problem: cfg.Problem = .{};
+             var used_fused = false;
+             if (comptime @hasField(D, "output")) {
+-                var all_greedy = l.e.canFusedArgmax() and l.pens.len() == 0;
++                var all_greedy = l.e.canFusedArgmax() and l.pens.len() == 0 and !any_tg;
+                 if (all_greedy) {
+                     for (windows) |w| {
+                         if (!isGreedy(w.stream.sampling) or w.masks.len != 0) {
+@@ -331,8 +498,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                     used_fused = true;
+                 }
+             }
+-            if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows }, &problem);
+-            var sampled: [128]u32 = undefined;
++            if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows, .tg_masks = if (any_tg) tg_masks[0..count] else &.{} }, &problem);
++            var sampled: [1024]u32 = undefined;
+             l.d.read(0, sampled[0..count]) catch |err| {
+                 l.e.fail();
+                 return err;
+@@ -352,7 +519,16 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+                 for (path, 0..) |row, i| if (row != i) return error.Qwen4KeepPath;
+                 _ = try l.find(w.stream);
+             }
+-            for (windows, paths) |w, path| try l.e.keep((try l.find(w.stream)).slot.?, path.len);
++            for (windows, paths) |w, path| {
++                const lane = try l.find(w.stream);
++                try l.e.keep(lane.slot.?, path.len);
++                if (comptime @hasDecl(D, "applyThaiGuard")) {
++                    if (path.len > 0 and path.len <= lane.tg_pending_len) {
++                        lane.tg_state = lane.tg_pending[path.len - 1];
++                    }
++                    lane.tg_pending_len = 0;
++                }
++            }
+         }
+         fn draft(_: *anyopaque, requests: []const be.DraftRequest) !void {
+             for (requests) |r| if (r.depth != 0 or r.lanes != null or r.early) return error.Qwen4NoDraftHead;
+diff --git a/zig/src/families/qwen4/native_admission.zig b/zig/src/families/qwen4/native_admission.zig
+index 9a0f9e65..daaf6d1c 100644
+--- a/zig/src/families/qwen4/native_admission.zig
++++ b/zig/src/families/qwen4/native_admission.zig
+@@ -44,9 +44,10 @@ pub const Options = struct {
+     mapped: ?@import("mapped_admission.zig").Request = null,
+     loops: ?u32 = null,
+     ane_columns: u32 = 0,
++    kv_peer_budget: u64 = 0,
+ };
+ pub fn maxBatchRows(o: Options) !usize {
+-    return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
++    return @min(@max(o.window, @as(usize, 128)), try std.math.mul(usize, o.window, o.streams));
+ }
+ pub const Plan = struct {
+     /// fp16 program weights plus input/output planes for the opted-in ANE share.
+@@ -68,14 +69,28 @@ pub const Plan = struct {
+     fn makeInternal(c: *const cfg.Config, backend: Backend, weights: u64, layout_opt: ?@import("state_layout.zig").Layout, extra_scratch: usize, o: Options, p: *cfg.Problem) !Plan {
+         const g = try check(c, backend, p);
+         if (o.capacity == 0 or o.capacity > c.context or o.capacity > std.math.maxInt(i32)) return p.reject("--context");
+-        if (o.window == 0 or o.window > 16) return p.reject("--window");
++        const max_win: usize = blk_mw: {
++            const proc = @import("sys").environment.Process{};
++            if (proc.get("TF_QWEN4_CUDA_EXL3")) |raw| {
++                if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "1")) break :blk_mw 1024;
++            }
++            break :blk_mw 16;
++        };
++        if (o.window == 0 or o.window > max_win) return p.reject("--window");
+         if (o.streams == 0 or o.streams > 128) return p.reject("--parallel");
+         const rows = try maxBatchRows(o);
+-        const scratch = try std.math.add(usize, extra_scratch, try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = @min(o.window, o.capacity), .logit_rows = rows, .streams = o.streams, .capacity = o.capacity }));
++        const is_cuda_exl3 = (max_win == 1024);
++        const logit_rows = if (is_cuda_exl3) @min(rows, @max(o.streams * 4, @as(usize, 64))) else rows;
++        const scratch = try std.math.add(usize, extra_scratch, try scratchBytes(c, g, backend, .{ .rows = rows, .call_rows = @min(o.window, o.capacity), .logit_rows = logit_rows, .streams = o.streams, .capacity = o.capacity }));
++        const paged_kv = (backend == .cuda and @import("state_layout.zig").kvPageTokensFromEnv(c) > 0);
+         const layout = layout_opt orelse try @import("state_layout.zig").Layout.of(c, o.capacity);
+         const state = try layout.deviceBytes(o.window);
++        const state_no_kv = state -| layout.kv_bytes;
+         const logits = try std.math.mul(usize, c.vocab, 2);
+-        const slots = try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
++        const slots = if (paged_kv)
++            try std.math.add(u64, try std.math.mul(u64, o.streams, try std.math.add(usize, state_no_kv, logits)), layout.kv_bytes)
++        else
++            try std.math.mul(u64, o.streams, try std.math.add(usize, state, logits));
+         const indexed = for (c.kinds[0..c.layers]) |kind| {
+             if (kind == .indexed_attention) break true;
+         } else false;
+@@ -83,8 +98,11 @@ pub const Plan = struct {
+         const ane: u64 = if (backend == .metal and o.ane_columns != 0) try @import("ane_share.zig").totalBytes(c, o.ane_columns, @import("ane_policy.zig").build_runtime_overhead) else 0;
+         const total = try std.math.add(u64, auxiliary, try std.math.add(u64, ane, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots))));
+         const admitted = try std.math.add(u64, total, if (o.shared_pool) o.embedding.pinned else 0);
+-        if (admitted > o.budget or o.embedding.pinned > o.pinned_budget) {
+-            @import("input_embedding.zig").refusal(p, o.embedding, admitted, o.budget, o.pinned_budget);
++        const total_kv: u64 = if (paged_kv) layout.kv_bytes else try std.math.mul(u64, o.streams, layout.kv_bytes);
++        const gpu0_min = admitted -| total_kv;
++        const max_budget = try std.math.add(u64, o.budget, o.kv_peer_budget);
++        if (gpu0_min > o.budget or admitted > max_budget or o.embedding.pinned > o.pinned_budget) {
++            @import("input_embedding.zig").refusal(p, o.embedding, admitted, max_budget, o.pinned_budget);
+             return error.Qwen4PathDoesNotFit;
+         }
+         return .{ .ane = ane, .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
+@@ -96,7 +114,8 @@ pub const ScratchShape = struct { rows: usize, call_rows: usize, logit_rows: usi
+ 
+ /// Scratch for one layer's temporaries over `s.rows` rows (finishLayer reuses them only after its residual write).
+ pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: ScratchShape) !usize {
+-    var columns = try std.math.mul(usize, c.wide(), 64);
++    const wide_mult: usize = if (backend == .cuda and s.rows > 128) 24 else 64;
++    var columns = try std.math.mul(usize, c.wide(), wide_mult);
+     for ([_]usize{ c.intermediate, c.lowrank, c.ple_dim, c.valueWidth(), c.convWidth(), g.projectionWidth() }) |n| columns = try std.math.add(usize, columns, try std.math.mul(usize, n, 8));
+     var scratch = try std.math.mul(usize, try std.math.mul(usize, s.rows, columns), 2);
+     scratch = try std.math.add(usize, scratch, try std.math.mul(usize, try std.math.mul(usize, s.logit_rows, c.vocab), 2));
+@@ -123,7 +142,11 @@ pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s:
+         for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
+     } else {
+         const z = try qsa.sizes(g, call);
+-        for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));
++        const sc_cap: usize = if (@import("state_layout.zig").kvPageTokensFromEnv(c) > 0) (128 * 1024 * 1024) else std.math.maxInt(usize);
++        for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |i| {
++            const b = if (i == 13) @min(z.bytes[i], sc_cap) else z.bytes[i];
++            scratch = try std.math.add(usize, scratch, try std.math.add(usize, b, 15));
++        }
+     }
+     return scratch;
+ }
+diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
+index dafcd3fd..ace305f9 100644
+--- a/zig/src/families/qwen4/native_host.zig
++++ b/zig/src/families/qwen4/native_host.zig
+@@ -7,7 +7,7 @@ pub fn refusal(o: anytype) ?[]const u8 {
+ }
+ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend) ?[]const u8 {
+     if (o.tp != 1 or o.rank != 0) return "Qwen4: --tp and --rank need the single-device path (1 and 0)";
+-    if (o.vision != null and backend != .metal) return "Qwen4: --vision needs a published dense image schema";
++    if (o.vision != null and backend != .metal and backend != .cuda) return "Qwen4: --vision needs a published dense image schema";
+     if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
+     if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
+     if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
+@@ -64,7 +64,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         config_ready: bool = false,
+         core_ready: bool = false,
+         started: bool = false,
++        kv_reclaim_joined: bool = false,
++        idx_reclaim_joined: [4]bool = @splat(false),
++        idx_reclaim_ctx: [4]IdxReclaimCtx = undefined,
+         next: ?*Self = null,
++        const IdxReclaimCtx = struct { host: *Self, rank: usize };
+         var retained: ?*Self = null;
+         var mutex: std.atomic.Mutex = .unlocked;
+         fn lock() void {
+@@ -122,7 +126,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             h.p = try P.open(a, io, o);
+             const platform = h.p.?;
+             const room = try platform.room(a, io);
+-            var cache: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else @min(@as(u64, 8) << 30, room / 10);
++            const paged_env = (E.Gpu.kind == .cuda and @import("state_layout.zig").kvPageTokensFromEnv(&c) > 0);
++            // In paged mode, snapshot metadata + GDN/tail live in Host RAM while full KV/Idx pages stay zero-copy inside the paged VRAM pools.
++            const store_budget: u64 = if (o.prompt_cache_gib) |g| @intFromFloat(g * 0x1p30) else if (paged_env) (@as(u64, 4) << 30) else @min(@as(u64, 8) << 30, room / 10);
++            var cache: u64 = if (paged_env) 0 else store_budget;
+             if (cache > room) {
+                 if (@hasDecl(P, "fitHint")) P.fitHint(a, io, o, &c, room, p);
+                 return error.Qwen4PathDoesNotFit;
+@@ -140,9 +147,17 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 } else null
+             else
+                 null;
++            const win: usize = blk: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_WINDOW")) |raw| {
++                    const v = std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10) catch @import("native_admission.zig").serving_window;
++                    if (v >= 4 and v <= 1024) break :blk v;
++                }
++                break :blk @import("native_admission.zig").serving_window;
++            };
+             var streams: usize = o.lanes;
+             while (streams > 0) : (streams -= 1) {
+-                const rows = @min(@as(usize, 128), streams * 16);
++                const rows = @min(@max(win, @as(usize, 128)), streams * win);
+                 const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
+                     if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
+                 else
+@@ -157,7 +172,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 }
+                 const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
+                 const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
+-                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = @import("native_admission.zig").serving_window, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool, .loops = o.loops, .variant = if (@hasField(Api.Open, "variant")) o.variant else null, .mapped = mapped };
++                const options: @import("native_admission.zig").Options = .{ .capacity = cap, .window = win, .streams = streams, .budget = room - cache - draw, .config_digest = digest, .embedding_residency = mode, .pinned_budget = pinned, .shared_pool = shared_pool, .loops = o.loops, .variant = if (@hasField(Api.Open, "variant")) o.variant else null, .mapped = mapped };
+                 h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
+                     if (err == error.Qwen4PathDoesNotFit) {
+                         if (@hasDecl(P, "fitHint")) if (o.lanes_fixed or streams == 1) P.fitHint(a, io, o, &c, room, p);
+@@ -171,6 +186,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             if (e.mapped_selection) |selection| cache = selection.cache;
+             h.d = try platform.drawer(a, e.c.vocab, e.plan.rows, e.o.streams);
+             h.drawer_ready = true;
++            if (comptime @hasDecl(D, "initThaiGuard")) {
++                try h.d.initThaiGuard(a, io, o.dir);
++            }
+             h.adapter = try A.init(a, e, &h.d);
+             h.adapter_ready = true;
+             var vision_offer: ?Api.Vision = null;
+@@ -181,7 +199,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 vision_offer = h.vis.?.offer();
+             }
+             h.hooks = .{ .adapter = &h.adapter };
+-            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, cache);
++            h.store = Api.prompt_cache.Store.init(a, h.hooks.snapshots(), .{ .lookahead = 0, .chunk = 16, .warm = .on }, store_budget);
+             h.store_ready = true;
+             if (o.keep) |n| h.store.most = @intCast(n);
+             var facts = h.adapter.facts();
+@@ -197,34 +215,88 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 backend = h.wrap.backend();
+             };
+             // A pack's own MTP head drafts by default; without one (or refused by name) copied drafts remain.
+-            if (!h.wrap_ready and o.drafts and c.mtp_layers > 0 and (o.mtp_drafts orelse default_mtp_depth) > 0) mtp: {
++            const env_mtp_depth: ?u32 = blk_md: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_MTP_DRAFTS")) |raw| {
++                    const t = std.mem.trim(u8, raw, " \t\r\n");
++                    if (t.len > 0) break :blk_md std.fmt.parseInt(u32, t, 10) catch null;
++                }
++                break :blk_md null;
++            };
++            const env_mtp_multi: bool = blk_mm: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_MTP_MULTI")) |raw| {
++                    const t = std.mem.trim(u8, raw, " \t\r\n");
++                    if (std.mem.eql(u8, t, "1")) break :blk_mm true;
++                }
++                break :blk_mm false;
++            };
++            const mtp_depth = o.mtp_drafts orelse env_mtp_depth orelse default_mtp_depth;
++            if (!h.wrap_ready and o.drafts and c.mtp_layers > 0 and mtp_depth > 0) mtp: {
+                 var why: cfg.Problem = .{};
+                 const room_now = platform.room(a, io) catch 0;
+-                // the default reads the prompt in long head passes; an explicit depth keeps a pass a prompt step
+-                const absorb_rows: usize = if (o.mtp_drafts == null) Mtp.prompt_rows else e.o.window;
+-                h.mtp = Mtp.load(a, e, &h.adapter, o.mtp_drafts orelse default_mtp_depth, absorb_rows, room_now -| cache, &why) catch |err| {
++                // EXL3 checkpoints use e.o.window to keep MTP scratch compact on 12GB GPUs
++                const absorb_rows: usize = if (o.mtp_drafts == null and env_mtp_depth == null and c.quant.mode != .exl3) Mtp.prompt_rows else e.o.window;
++                h.mtp = Mtp.load(a, e, &h.adapter, mtp_depth, absorb_rows, room_now -| cache, &why) catch |err| {
+                     std.log.warn("Qwen4: MTP drafting is off ({s}); copied drafts remain", .{if (why.name().len > 0) why.name() else @errorName(err)});
+                     break :mtp;
+                 };
+-                h.mtp.?.lone_only = o.mtp_drafts == null; // the default drafts where it pays: rounds of one live stream
++                h.mtp.?.lone_only = if (env_mtp_multi) false else (o.mtp_drafts == null);
+                 h.wrap = try L.drafted.Drafted.init(a, backend, h.mtp.?.drafter());
+                 h.wrap_ready = true;
+                 facts = h.wrap.facts(facts);
+                 backend = h.wrap.backend();
+             }
+-            h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(e.o.window - 1));
++            if (comptime @hasDecl(E.Gpu, "initTpKvPool")) {
++                try e.gpu.initTpKvPool(e.o.capacity, e.o.window, e.o.streams);
++            }
++            const has_paged = if (comptime @hasDecl(E.Gpu, "hasPagedKv")) e.gpu.hasPagedKv() else false;
++            const effective_cache: u64 = if (has_paged) store_budget else cache;
++            if (!has_paged and paged_env) {
++                // Paged env was set but engine fell back to non-paged; keep cache off to avoid VRAM overrun.
++                h.store.budget = 0;
++            }
++            const max_draft_w = @min(e.o.window, @import("state_layout.zig").Layout.rollbackCap(e.o.window));
++            h.config = try L.Config.init(a, facts, @intCast(e.o.window), @intCast(if (max_draft_w > 1) max_draft_w - 1 else 1));
+             h.config_ready = true;
+             h.clock = .{ .io = io };
+             h.core = L.Engine.init(a, &h.config, backend, h.clock.clock());
+             h.core_ready = true;
+             var state = e.slots[0].state;
+             state.pos = 1;
++            const min_state_bytes: u64 = if (has_paged and comptime @hasDecl(E.Gpu, "pagedSnapBytes"))
++                e.gpu.pagedSnapBytes(1, state.layout.state_bytes, c.vocab)
++            else
++                try A.Snap.charge(&state);
++            const cache_on = effective_cache > 0 and (has_paged or !paged_env);
+             const draft_sources: Api.DraftSources = if (has_draft and h.dflash != null) .{ .drafter = .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter.? } } else .{};
+-            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = 16, .vision = vision_offer, .prompt_cache = cache > 0, .warm_turns = cache > 0, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = cache, .minimum_state_bytes = try A.Snap.charge(&state) }, .policy = if (c.quant.mode == .exl3) "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows" else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (if (@hasField(E, "expert_identity")) e.expert_identity != null else false) "Qwen4 MoE, EXLR8 routed units with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
++            h.host = Api.LaneHost.init(a, io, &h.core, .{ .name = "qwen4", .lanes = @intCast(e.o.streams), .context_window = @intCast(e.o.capacity), .context_fitted = e.o.capacity != cap, .structures = true, .penalties = @hasDecl(D, "penalize"), .prefill_step = @intCast(e.o.window), .vision = vision_offer, .admit = if (has_paged) .{ .ctx = h, .fits = pagedFits, .refuse = pagedRefuse } else null, .prompt_cache = cache_on, .warm_turns = cache_on, .plain_only = !o.drafts, .draft_sources = draft_sources, .prompt_cache_capacity = .{ .budget_bytes = if (cache_on) effective_cache else 0, .minimum_state_bytes = min_state_bytes }, .policy = if (c.quant.mode == .exl3) "Qwen4 MoE, EXL3 projections and experts with disk-mapped n-gram rows" else if (e.reader.stats.shared_expert == .tfp6) "Qwen4 MoE, TFP6 routed and shared experts with checkpoint-flagged A8" else if (if (@hasField(E, "expert_identity")) e.expert_identity != null else false) "Qwen4 MoE, EXLR8 routed units with bf16 activations" else if (c.experts > 0) "Qwen4 MoE, TFQ5 routed weights with bf16 activations" else "Qwen4 dense, stored weights with bf16 activations" });
+             h.host.health = .{ .ctx = h, .read = healthy };
+             h.host.explain = .{ .ctx = h, .text = explain };
+-            h.host.cache = if (cache > 0) &h.store else null;
+-            h.host.keep_reply = cache > 0;
++            h.host.cache = if (cache_on) &h.store else null;
++            h.host.keep_reply = cache_on;
++            if (has_paged) {
++                if (comptime @hasDecl(E.Gpu, "kvPoolPtr")) {
++                    if (e.gpu.kvPoolPtr()) |pool_ptr| {
++                        try h.host.countPool(pool_ptr);
++                        if (cache_on) {
++                            try pool_ptr.joinReclaim(.{ .ctx = h, .call = reclaimKvPool });
++                            h.kv_reclaim_joined = true;
++                        }
++                    }
++                }
++                if (cache_on and comptime @hasDecl(E.Gpu, "idxPoolPtr") and @hasDecl(E.Gpu, "tpWorld")) {
++                    const world = @min(e.gpu.tpWorld(), h.idx_reclaim_ctx.len);
++                    for (0..world) |r| {
++                        h.idx_reclaim_ctx[r] = .{ .host = h, .rank = r };
++                        if (e.gpu.idxPoolPtr(r)) |ip| {
++                            try ip.joinReclaim(.{ .ctx = &h.idx_reclaim_ctx[r], .call = reclaimIdxPool });
++                            h.idx_reclaim_joined[r] = true;
++                        }
++                    }
++                }
++            }
++            errdefer if (has_paged) h.host.uncountPool();
+             try h.host.start();
+             h.started = true;
+             if (e.mapped_selection) |selection| if (selection.reduced or selection.reserve_unmet) {
+@@ -239,6 +311,51 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+             const b = if (h.bound) |*b| b else return 0;
+             return Dflash.deviceBytes(&b.graph, streams);
+         }
++        fn pagedFits(ctx: *anyopaque, prompt: u32, max_tokens: u32) bool {
++            const h: *Self = @ptrCast(@alignCast(ctx));
++            const e = h.e orelse return false;
++            if (comptime !@hasDecl(E.Gpu, "fitsPaged")) return false;
++            var free_mask: u128 = 0;
++            for (e.slots) |*slot| if (!slot.leased) {
++                if (slot.state.tp_slot_idx) |sid| free_mask |= (@as(u128, 1) << @intCast(sid));
++            };
++            return e.gpu.fitsPaged(free_mask, prompt, max_tokens, e.o.capacity, e.o.window);
++        }
++        fn reclaimKvPool(ctx: *anyopaque, need: usize) bool {
++            const h: *Self = @ptrCast(@alignCast(ctx));
++            const e = h.e orelse return false;
++            if (comptime !@hasDecl(E.Gpu, "kvPoolPtr")) return false;
++            const kvp = e.gpu.kvPoolPtr() orelse return false;
++            const Left = struct {
++                pool: *@TypeOf(kvp.*),
++                need: usize,
++                pub fn fits(self: @This()) bool {
++                    return self.pool.available() >= self.need;
++                }
++            };
++            return h.store.giveBack(null, &.{}, Left{ .pool = kvp, .need = need });
++        }
++        fn reclaimIdxPool(ctx: *anyopaque, need: usize) bool {
++            const rc: *IdxReclaimCtx = @ptrCast(@alignCast(ctx));
++            const h = rc.host;
++            const e = h.e orelse return false;
++            if (comptime !@hasDecl(E.Gpu, "idxPoolPtr")) return false;
++            const idxp = e.gpu.idxPoolPtr(rc.rank) orelse return false;
++            const Left = struct {
++                pool: *@TypeOf(idxp.*),
++                need: usize,
++                pub fn fits(self: @This()) bool {
++                    return self.pool.available() >= self.need;
++                }
++            };
++            return h.store.giveBack(null, &.{}, Left{ .pool = idxp, .need = need });
++        }
++        fn pagedRefuse(ctx: *anyopaque, prompt: u32, max_tokens: u32) ?[]const u8 {
++            const h: *Self = @ptrCast(@alignCast(ctx));
++            const e = h.e orelse return "engine unavailable";
++            if (comptime !@hasDecl(E.Gpu, "refusePaged")) return null;
++            return e.gpu.refusePaged(prompt, max_tokens, e.o.capacity, e.o.window);
++        }
+         fn healthy(p: *anyopaque) bool {
+             const h: *Self = @ptrCast(@alignCast(p));
+             return h.e.?.healthy() and h.p.?.healthy();
+@@ -249,6 +366,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 error.Qwen4TextOnly => "Qwen4 serves text only",
+                 error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
+                 error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
++                error.LaneMemory => "out of memory",
+                 else => null,
+             };
+         }
+@@ -280,6 +398,22 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+                 h.wrap.deinit();
+                 h.wrap_ready = false;
+             }
++            if (h.e) |e| {
++                if (h.kv_reclaim_joined) {
++                    if (comptime @hasDecl(E.Gpu, "kvPoolPtr")) {
++                        if (e.gpu.kvPoolPtr()) |kvp| kvp.leaveReclaim(h);
++                    }
++                    h.kv_reclaim_joined = false;
++                }
++                if (comptime @hasDecl(E.Gpu, "idxPoolPtr")) {
++                    for (0..h.idx_reclaim_joined.len) |r| {
++                        if (h.idx_reclaim_joined[r]) {
++                            if (e.gpu.idxPoolPtr(r)) |ip| ip.leaveReclaim(&h.idx_reclaim_ctx[r]);
++                            h.idx_reclaim_joined[r] = false;
++                        }
++                    }
++                }
++            }
+             if (h.store_ready) {
+                 h.store.deinit();
+                 h.store_ready = false;

@@ -1,0 +1,830 @@
+# EXL3 grouped experts, local weighted reduction, and prompt linear kernels
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Adds local weighted MoE down-projection reduction, P2P grouped EXL3 expert kernels, prompt linear helpers, and Zig bindings.
+# Files (5): zig/kernels/cuda/exl3_experts.cu, zig/kernels/cuda/exl3_grouped.cuh, zig/kernels/cuda/exl3_prompt.cuh, zig/src/cuda/exl3_experts.zig, zig/src/cuda/exl3_prompt.zig
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index a2a440db..8dc6a7aa 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -11,7 +11,7 @@
+ // ---------------------------------------------------------------------------------------------------------------
+ 
+ // sm_120 and sm_121 read a warp's next k tile ahead, bit-equal (contract_exl3_grouped.zig); older SMs keep main's loop.
+-#if __CUDA_ARCH__ >= 1200
++#if __CUDA_ARCH__ >= 860
+ constexpr int GROUPED_LOAD = tf_exl3::AHEAD;
+ #else
+ constexpr int GROUPED_LOAD = tf_exl3::PLAIN;
+@@ -137,6 +137,57 @@ extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
+     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
+ }
+ 
++extern "C" __global__ void __launch_bounds__(512) tf_exl3_experts_rot_in_fused(const RotInArgs a) {
++    const int p = blockIdx.x;
++    const int e = a.pick[p];
++    if (e < 0 || e >= a.experts) return;
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int nwarps = blockDim.x >> 5;
++    const int row = p / a.slots;
++    const int nblks = a.k >> 7;
++    const uint2* __restrict__ xr_base = reinterpret_cast<const uint2*>(reinterpret_cast<const uint16_t*>(a.x) + (size_t)row * a.x_stride);
++    const uint2* __restrict__ s0_base = reinterpret_cast<const uint2*>(a.suh0 + (size_t)e * a.k);
++    const uint2* __restrict__ s1_base = reinterpret_cast<const uint2*>(a.suh1 + (size_t)e * a.k);
++    uint2* __restrict__ o0_base = reinterpret_cast<uint2*>(a.out0 + (size_t)p * a.k);
++    uint2* __restrict__ o1_base = reinterpret_cast<uint2*>(a.out1 + (size_t)p * a.k);
++    for (int blk = warp; blk < nblks; blk += nwarps) {
++        const int idx = (blk << 5) + lane;
++        const uint2 xv = __ldg(xr_base + idx);
++        const uint2 s0v = __ldg(s0_base + idx);
++        const uint2 s1v = __ldg(s1_base + idx);
++        const __half2* s0h = reinterpret_cast<const __half2*>(&s0v);
++        const __half2* s1h = reinterpret_cast<const __half2*>(&s1v);
++        const float2 s0f0 = __half22float2(s0h[0]), s0f1 = __half22float2(s0h[1]);
++        const float2 s1f0 = __half22float2(s1h[0]), s1f1 = __half22float2(s1h[1]);
++        float2 xf0, xf1;
++        if (a.x_dtype == 1) {
++            const __nv_bfloat162* xbh = reinterpret_cast<const __nv_bfloat162*>(&xv);
++            xf0 = __bfloat1622float2(xbh[0]);
++            xf1 = __bfloat1622float2(xbh[1]);
++        } else {
++            const __half2* xhh = reinterpret_cast<const __half2*>(&xv);
++            xf0 = __half22float2(xhh[0]);
++            xf1 = __half22float2(xhh[1]);
++        }
++        float v0[4] = { xf0.x * s0f0.x, xf0.y * s0f0.y, xf1.x * s0f1.x, xf1.y * s0f1.y };
++        float v1[4] = { xf0.x * s1f0.x, xf0.y * s1f0.y, xf1.x * s1f1.x, xf1.y * s1f1.y };
++        fwht128(v0, lane);
++        fwht128(v1, lane);
++        half out0_h[4], out1_h[4];
++        out0_h[0] = __float2half_rn(v0[0] * HAD_SCALE);
++        out0_h[1] = __float2half_rn(v0[1] * HAD_SCALE);
++        out0_h[2] = __float2half_rn(v0[2] * HAD_SCALE);
++        out0_h[3] = __float2half_rn(v0[3] * HAD_SCALE);
++        out1_h[0] = __float2half_rn(v1[0] * HAD_SCALE);
++        out1_h[1] = __float2half_rn(v1[1] * HAD_SCALE);
++        out1_h[2] = __float2half_rn(v1[2] * HAD_SCALE);
++        out1_h[3] = __float2half_rn(v1[3] * HAD_SCALE);
++        o0_base[idx] = *reinterpret_cast<const uint2*>(out0_h);
++        o1_base[idx] = *reinterpret_cast<const uint2*>(out1_h);
++    }
++}
++
+ // Program (slot, 128-block of the width): splits summed in order, rotated, * svh, SwiGLU (0: bf16, 1: fp32), then Xd.
+ struct GateUpArgs {
+     const float* z; // [(mat * sk + split) * P + p] * N + col
+@@ -264,7 +315,7 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
+             a.y[(size_t)p * a.d + n + j] = o[j];
+         }
+-    } else {
++    } else if (a.wts) {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
+     }
+@@ -287,6 +338,115 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+ 
+ }  // namespace tf_exl3
+ 
++
++struct GroupLocalArgs {
++    const int* global_pick; // int32 [rows * slots] (may be P2P on GPU 0!)
++    int* local_pick; // int32 [rows * slots] (written on local GPU)
++    int* uids; // int32 [nexp_max]
++    int* ucount; // int32 [1]
++    int* members; // int32 [nexp_max, maxm]
++    int rows, slots, base, experts, maxm;
++};
++
++// Compact 256-thread fused localize + group for experts <= 256 (eliminates q4_localize_ids & 1024-thread group overhead)
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_group_local(const GroupLocalArgs a) {
++    extern __shared__ int sh_pick[];
++    __shared__ int warp_tot[8];
++    const int n = a.rows * a.slots;
++    for (int i = threadIdx.x; i < n; i += 256) {
++        int id = a.global_pick[i] - a.base;
++        int lid = (id >= 0 && id < a.experts) ? id : -1;
++        sh_pick[i] = lid;
++        a.local_pick[i] = lid;
++    }
++    __syncthreads();
++    const int e = threadIdx.x;
++    int c = 0;
++    if (e < a.experts) {
++        for (int i = 0; i < n; ++i) c += (sh_pick[i] == e);
++    }
++    const int used = (c > 0) ? 1 : 0;
++    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
++    int inc = used;
++#pragma unroll
++    for (int o = 1; o < 32; o <<= 1) {
++        int v = __shfl_up_sync(0xffffffffu, inc, o);
++        if (lane >= o) inc += v;
++    }
++    if (lane == 31) warp_tot[warp] = inc;
++    __syncthreads();
++    if (warp == 0) {
++        int v = (lane < 8) ? warp_tot[lane] : 0;
++        int s = v;
++#pragma unroll
++        for (int o = 1; o < 8; o <<= 1) {
++            int x = __shfl_up_sync(0xffffffffu, s, o);
++            if (lane >= o) s += x;
++        }
++        if (lane < 8) warp_tot[lane] = s - v;
++        if (lane == 7) a.ucount[0] = s;
++    }
++    __syncthreads();
++    if (used) {
++        const int place = warp_tot[warp] + inc - 1;
++        a.uids[place] = e;
++        int j = 0;
++        for (int i = 0; i < n && j < a.maxm; ++i) {
++            if (sh_pick[i] == e) a.members[place * a.maxm + j++] = (i / a.slots) * 32 + (i % a.slots);
++        }
++        for (; j < a.maxm; ++j) a.members[place * a.maxm + j] = -1;
++    }
++}
++
++struct DownLocalWeightedArgs {
++    const float* z; // [split * P + p] * D + col
++    const int* pick; // int32 [P]
++    const half* svh_d; // fp16 [E, D]
++    const __nv_bfloat16* wts; // bf16 [rows, slots]
++    float* partial_out; // fp32 [rows, D] (LOCAL to this GPU!)
++    int p, d, sk, experts, slots;
++};
++
++extern "C" __global__ void tf_exl3_down_local_weighted(const DownLocalWeightedArgs a) {
++    __shared__ float4 part[32][32]; // [slot][lane]
++    const int r = blockIdx.x, blk = blockIdx.y;
++    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const int n = blk * 128 + 4 * lane;
++    const int p = r * a.slots + k;
++    const int e = a.pick[p];
++    float4 weighted = make_float4(0.f, 0.f, 0.f, 0.f);
++    if (e >= 0 && e < a.experts) {
++        float v[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            float sum = 0.f;
++            for (int q = 0; q < a.sk; ++q) sum += a.z[((size_t)q * a.p + p) * a.d + n + j];
++            v[j] = sum;
++        }
++        tf_exl3::fwht128(v, lane);
++        const float w = __bfloat162float(a.wts[p]);
++        float o[4];
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const float val = v[j] * tf_exl3::HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
++            o[j] = __bfloat162float(__float2bfloat16(val * w));
++        }
++        weighted = make_float4(o[0], o[1], o[2], o[3]);
++    }
++    part[k][lane] = weighted;
++    __syncthreads();
++    if (k != 0) return;
++    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
++    for (int q = 0; q < a.slots; ++q) {
++        const float4 u = part[q][lane];
++        acc0 += u.x;
++        acc1 += u.y;
++        acc2 += u.z;
++        acc3 += u.w;
++    }
++    *reinterpret_cast<float4*>(a.partial_out + (size_t)r * a.d + n) = make_float4(acc0, acc1, acc2, acc3);
++}
++
+ extern "C" __global__ void tf_exl3_plan_rotate(const PlanStage a) {
+     const int it = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
+     if (it >= a.counts[0]) return;
+@@ -327,7 +487,7 @@ extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict
+ }
+ 
+ // Gate and up of one width K2 (8: 4 bits, 6: 3 bits), the shared expert skipped before any payload read.
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+@@ -340,8 +500,8 @@ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const hal
+ 
+     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];   // one buffer for either instantiation
+     __shared__ int rows_sh[TPM];
+-    if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+-    else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
++    if (xdiv > 1) tgateup<TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
++    else tgateup<2 * TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+@@ -360,7 +520,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const
+ }
+ 
+ // Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+         float* __restrict__ y, int K, int D, int skip) {
+@@ -376,7 +536,7 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<1, TPM, K2, CB>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+     float* Ed = reinterpret_cast<float*>(smem_raw);
+     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+         if (hf) __syncthreads();
+@@ -399,6 +559,50 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
+     }
+ }
+ 
++template <int K2, int CB = CB_MCG>
++__device__ __forceinline__ void prompt_down_weighted(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        const __nv_bfloat16* __restrict__ wts_bf16, float* __restrict__ partial_out, int K, int D, int slots, int skip) {
++
++    __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
++    __shared__ int rows_sh[TPM];
++    const int cb = blockIdx.x, item = blockIdx.y;
++    if (item >= counts[0]) return;
++    const int e = items[3 * item];
++    if (e == skip) return;
++    const int first = items[3 * item + 1], cnt = items[3 * item + 2];
++    if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
++    __syncthreads();
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    float acc[TMT][TNB][4];
++    tmain<1, TPM, K2, CB>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
++    float* Ed = reinterpret_cast<float*>(smem_raw);
++    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
++        if (hf) __syncthreads();
++        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
++        __syncthreads();
++        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
++            const int p = rows_sh[hf * TPH + i];
++            const int row = p / slots;
++            const float wt = __bfloat162float(wts_bf16[p]);
++#pragma unroll
++            for (int blk = 0; blk < 2; ++blk) {
++                const int n = cb * 256 + blk * 128 + 4 * lane;
++                float v[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
++                fwht128(v, lane);
++                float* o = partial_out + (size_t)row * D + n;
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float val = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
++                    atomicAdd(o + j, __bfloat162float(__float2bfloat16(val * wt)));
++                }
++            }
++        }
++    }
++}
++
+ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+         float* __restrict__ y, int K, int D, int skip) {
+@@ -465,3 +669,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m8(cons
+         float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
+     if (!other_width<8>(items, counts, k2, skip)) prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+ }
++
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mul1_k8(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
++    prompt_gu<8, CB_MUL1>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_mul1_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
++        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
++        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
++        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
++    prompt_gu<6, CB_MUL1>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_w_mul1_k8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        const __nv_bfloat16* __restrict__ wts_bf16, float* __restrict__ partial_out, int K, int D, int slots, int skip) {
++    prompt_down_weighted<8, CB_MUL1>(Xd, Td, items, counts, members, svh_d, wts_bf16, partial_out, K, D, slots, skip);
++}
++
++extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_w_mul1_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
++        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
++        const __nv_bfloat16* __restrict__ wts_bf16, float* __restrict__ partial_out, int K, int D, int slots, int skip) {
++    prompt_down_weighted<6, CB_MUL1>(Xd, Td, items, counts, members, svh_d, wts_bf16, partial_out, K, D, slots, skip);
++}
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index 59d3d61a..3146c809 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -34,7 +34,7 @@ __device__ __forceinline__ void ldg_at(const uint32_t* p, const int (&at)[LW], u
+ }
+ 
+ // PLAIN at sm_120 up is the contract's baseline alone (the served kernels read ahead): its indices before the loop.
+-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
++#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+ constexpr bool plain_at_once = true;
+ #else
+ constexpr bool plain_at_once = false;
+diff --git a/zig/kernels/cuda/exl3_prompt.cuh b/zig/kernels/cuda/exl3_prompt.cuh
+index cbbf60d1..e017105a 100644
+--- a/zig/kernels/cuda/exl3_prompt.cuh
++++ b/zig/kernels/cuda/exl3_prompt.cuh
+@@ -5,13 +5,13 @@
+ namespace tf_exl3_prompt {
+ using namespace tf_exl3;
+ // One mcg tile of K2 half-bits a value (8: 4 bits, 6: 3 bits) from shared memory into this lane's B fragments.
+-template <int K2>
++template <int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void decode_tile_p(const uint32_t* tile, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+     uint32_t w[lane_words<K2>()];
+     int word, offset;
+     lane_start<K2>(lane, word, offset);
+     for (int i = 0; i < lane_words<K2>(); ++i) w[i] = tile[(word + i) % tile_words<K2>()];
+-    decode_lane<K2, CB_MCG>(w, lane, b0, b1);
++    decode_lane<K2, CB>(w, lane, b0, b1);
+ }
+ __device__ __forceinline__ void cp_async16(void* dst, const void* src, bool valid) {
+     tf_common::cp16z(dst, src, valid);
+@@ -44,7 +44,7 @@ __device__ __forceinline__ void ttile(int q, int cb, int& mat, int& nt) {
+ }
+ 
+ // Main loop: acc[i][nb] = warp tile i x members nb * 8 .. + 7 over K; XR rows a stage (TPM if X0 == X1, else 2 TPM).
+-template <int MATS, int XR, int K2>
++template <int MATS, int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* __restrict__ X1, const uint64_t* __restrict__ tp0,
+         const uint64_t* __restrict__ tp1, const int* rows_sh, int cnt, int e, int K, int NTILES, int cb, int xdiv,
+         half* stage, float (&acc)[TMT][TNB][4]) {
+@@ -101,7 +101,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
+ #pragma unroll
+             for (int i = 0; i < TMT; ++i) {
+                 uint32_t b0[2], b1[2];
+-                decode_tile_p<K2>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
++                decode_tile_p<K2, CB>(ws + ((size_t)(warp * TMT + i) * TKT + kk) * TW, lane, b0, b1);
+                 a[i][0] = b0[0]; a[i][1] = b1[0]; a[i][2] = b0[1]; a[i][3] = b1[1];
+             }
+ #pragma unroll
+@@ -140,7 +140,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
+         }
+ }
+ 
+-template <int XR, int K2>
++template <int XR, int K2, int CB = CB_MCG>
+ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
+         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
+@@ -152,7 +152,7 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
+     __syncthreads();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     float acc[TMT][TNB][4];
+-    tmain<2, XR, K2>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
++    tmain<2, XR, K2, CB>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+     float* Eg = reinterpret_cast<float*>(smem_raw);
+     int mat, nt;
+     ttile<2>(warp * TMT, cb, mat, nt);
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index 33200e66..55ddc61d 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -65,6 +65,16 @@ pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
+     return error.TileNotBuilt;
+ }
+ 
++fn downSk(k: usize, n: usize) !u32 {
++    const base = try plan(k, n, false);
++    const proc = @import("sys").environment.Process{};
++    if (proc.get("TF_QWEN4_EXL3_DSK")) |raw| {
++        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
++        if (std.mem.eql(u8, trimmed, "2") and k % (16 * 2 * 4) == 0 and n % 128 == 0) return 2;
++    }
++    return base;
++}
++
+ /// One call's buffers (exl3/experts.py Scratch), laid out in scratch()'s order, each 256-byte aligned.
+ pub const Scratch = struct {
+     xg: u64, // fp16 [P, D], the rotated gate inputs
+@@ -77,6 +87,7 @@ pub const Scratch = struct {
+     members: u64, // int32 [min(P, E), rows], row * 32 + slot, -1 after the last member
+     rows: usize, // the row capacity the buffers hold
+     slots: usize, // slots a row, at most 32
++    z_rows: usize = 0, // row capacity of z when y_pair == 0
+ };
+ 
+ /// The byte size of the scratch buffers for a layer and row capacity, or error.TileNotBuilt when plan() fails.
+@@ -91,11 +102,13 @@ pub fn fusedBytes(l: Layer, rows: usize, slots: usize) !usize {
+ 
+ fn layoutBytes(l: Layer, rows: usize, slots: usize, y_pair: usize) !usize {
+     const g_sk = try plan(l.dims, l.width, true);
+-    const d_sk = try plan(l.width, l.dims, false);
++    const d_sk = try downSk(l.width, l.dims);
+     const p = rows * slots;
++    const z_rows: usize = if (y_pair == 0) @min(rows, @as(usize, 32)) else rows;
++    const zp = z_rows * slots;
+     const maxu = @min(p, l.experts);
+     return align256(p * l.dims * 2) + align256(p * l.dims * 2) + align256(p * l.width * 2) +
+-        align256(@max(2 * g_sk * l.width, d_sk * l.dims) * p * 4) + align256(p * y_pair) +
++        align256(@max(2 * g_sk * l.width, d_sk * l.dims) * zp * 4) + align256(p * y_pair) +
+         align256(maxu * 4) + 256 + align256(maxu * rows * 4);
+ }
+ 
+@@ -117,8 +130,10 @@ pub fn fusedScratch(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
+ 
+ fn carve(base: u64, l: Layer, rows: usize, slots: usize, y_pair: usize) !Scratch {
+     const p = rows * slots;
++    const z_rows: usize = if (y_pair == 0) @min(rows, @as(usize, 32)) else rows;
++    const zp = z_rows * slots;
+     const g_sk = try plan(l.dims, l.width, true);
+-    const d_sk = try plan(l.width, l.dims, false);
++    const d_sk = try downSk(l.width, l.dims);
+     const maxu = @min(p, l.experts);
+     var at = base;
+     const take = struct {
+@@ -131,12 +146,12 @@ fn carve(base: u64, l: Layer, rows: usize, slots: usize, y_pair: usize) !Scratch
+     const xg = take(&at, p * l.dims * 2);
+     const xu = take(&at, p * l.dims * 2);
+     const xd = take(&at, p * l.width * 2);
+-    const z = take(&at, @max(2 * g_sk * l.width, d_sk * l.dims) * p * 4);
++    const z = take(&at, @max(2 * g_sk * l.width, d_sk * l.dims) * zp * 4);
+     const y = take(&at, p * y_pair);
+     const ids = take(&at, maxu * 4);
+     const count = take(&at, 4);
+     const members = take(&at, maxu * rows * 4);
+-    return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
++    return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots, .z_rows = z_rows };
+ }
+ 
+ /// The loaded kernels.
+@@ -144,9 +159,12 @@ pub const Experts = struct {
+     mod: Module,
+     group: Function,
+     rot_in: Function,
++    rot_in_fused: ?Function = null,
+     grouped: [3]Function, // one per codebook
+     gateup: Function,
+     down_combine: Function,
++    down_local_weighted: Function = undefined,
++    group_local: Function = undefined,
+     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+     capped: Function = undefined, // the gate/up epilogue for act_mode 3
+     prompt: prompt.Kernels = undefined,
+@@ -172,6 +190,7 @@ pub const Experts = struct {
+         e.group = try e.mod.function("tf_exl3_group");
+         try e.group.allowDynamicShared(64 * 1024);
+         e.rot_in = try e.mod.function("tf_exl3_experts_rot_in");
++        e.rot_in_fused = e.mod.function("tf_exl3_experts_rot_in_fused") catch null;
+         e.grouped = .{
+             try e.mod.function("tf_exl3_grouped_0"),
+             try e.mod.function("tf_exl3_grouped_1"),
+@@ -181,6 +200,8 @@ pub const Experts = struct {
+         e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
+         e.capped = try e.mod.function("tf_exl3_gateup_capped");
+         e.down_combine = try e.mod.function("tf_exl3_down_combine");
++        e.down_local_weighted = try e.mod.function("tf_exl3_down_local_weighted");
++        e.group_local = try e.mod.function("tf_exl3_group_local");
+         return e;
+     }
+ 
+@@ -188,6 +209,15 @@ pub const Experts = struct {
+         e.mod.unload();
+     }
+ 
++    fn launchRotIn(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, p: usize, d: usize, args: *launch_.Args) !void {
++        if (e.rot_in_fused != null and (d % 128) == 0 and (stride & 3) == 0 and (x & 7) == 0 and (l.suh_g & 7) == 0 and (l.suh_u & 7) == 0) {
++            const nwarps: u32 = @intCast(@min(@as(usize, 16), d / 128));
++            try launch_.launch(e.rot_in_fused.?, .{ .grid = .{ .x = @intCast(p), .y = 1, .z = 1 }, .block = .{ .x = nwarps * 32, .y = 1, .z = 1 } }, s, args);
++        } else {
++            try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, args);
++        }
++    }
++
+     /// Per-slot FP32 outputs after the same BF16-up contract; the caller owns its routing-weight reduction.
+     pub fn runSlots(e: *const Experts, s: Stream, l: Layer, x: u64, stride: usize, dtype: DType, pick: u64, rows: usize, sc: Scratch) !void {
+         try e.run(s, l, x, stride, dtype, pick, 0, rows, 0, sc);
+@@ -209,7 +239,7 @@ pub const Experts = struct {
+         // SwiGLU-OAI: Grouped only
+         if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
+         const g_sk = try plan(d, w, true);
+-        const d_sk = try plan(w, d, false);
++        const d_sk = try downSk(w, d);
+         const p = rows * slots;
+         const maxu = @min(p, l.experts);
+         const mt = (rows + 15) / 16;
+@@ -263,7 +293,7 @@ pub const Experts = struct {
+         r.add(i32d(d));
+         r.add(i32d(slots));
+         r.add(i32d(l.experts));
+-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
++        try e.launchRotIn(s, l, x, x_stride, p, d, &r);
+ 
+         var g: launch_.Args = .{};
+         g.add(sc.xg);
+@@ -343,6 +373,259 @@ pub const Experts = struct {
+         cb.add(i32d(slots));
+         try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+     }
++
++    fn usePromptMul1(l: Layer, rows: usize, it: ?Items) bool {
++        if (it == null or rows < 32 or l.codebook != .mul1) return false;
++        if (l.gu_stride != 0 or l.dims == 0 or l.width == 0 or l.dims % 256 != 0 or l.width % 128 != 0) return false;
++        if (l.act_mode != 0 and l.act_mode != 1) return false;
++        if (l.experts > grouped.max_experts) return false;
++        const pw = prompt.widths(l);
++        if ((pw.gu != 6 and pw.gu != 8) or (pw.d != 6 and pw.d != 8)) return false;
++        const proc = @import("sys").environment.Process{};
++        if (proc.get("TF_QWEN4_EXL3_PROMPT")) |raw| {
++            if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) return false;
++        }
++        return true;
++    }
++
++    /// Like runWith, but reduces local experts weighted by bf16 routing weights into local FP32 partial_out [rows, D].
++    pub fn runLocalWeighted(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, global_pick: u64, base_expert: u32, pick: u64, wts_bf16: u64, rows: usize, partial_out: u64, sc: Scratch, it: ?Items) !void {
++        const i32d = struct { fn f(v: usize) i32 { return @intCast(v); } }.f;
++        const d = l.dims;
++        const w = l.width;
++        const slots = sc.slots;
++        std.debug.assert(rows >= 1 and rows <= sc.rows);
++        std.debug.assert(slots >= 1 and slots <= 32);
++        std.debug.assert(l.experts >= 1 and l.experts <= 4096);
++        if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
++        if (usePromptMul1(l, rows, it)) {
++            const it_val = it.?;
++            const p = rows * slots;
++            const pw = prompt.widths(l);
++            const route_experts = if (it_val.reject_invalid) l.experts else l.experts + 1;
++            try it_val.router.route(s, pick, p, route_experts, prompt.tile, it_val.plan);
++
++            var r: launch_.Args = .{};
++            r.add(x);
++            r.add(i32d(x_stride));
++            r.add(@as(i32, @backingInt(x_dtype)));
++            r.add(pick);
++            r.add(l.suh_g);
++            r.add(l.suh_u);
++            r.add(sc.xg);
++            r.add(sc.xu);
++            r.add(i32d(d));
++            r.add(i32d(slots));
++            r.add(i32d(l.experts));
++            try e.launchRotIn(s, l, x, x_stride, p, d, &r);
++
++            const p_items = grouped.maxItems(p, route_experts, prompt.tile);
++            const gu_fn = if (pw.gu == 6) e.prompt.gateup_mul1_k6 else e.prompt.gateup_mul1;
++            var ga: launch_.Args = .{};
++            ga.add(sc.xg);
++            ga.add(sc.xu);
++            ga.add(l.gate);
++            ga.add(l.up);
++            ga.add(it_val.plan.items);
++            ga.add(it_val.plan.counts);
++            ga.add(it_val.plan.members);
++            ga.add(l.svh_g);
++            ga.add(l.svh_u);
++            ga.add(l.suh_d);
++            ga.add(sc.xd);
++            ga.add(i32d(d));
++            ga.add(i32d(w));
++            ga.add(@as(i32, 1));
++            ga.add(l.limit);
++            ga.add(l.act_mode);
++            ga.add(@as(i32, -1));
++            try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(w / 128), .y = @intCast(p_items), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &ga);
++
++            try s.d.check(s.d.api.cuMemsetD32Async(partial_out, 0, rows * d, s.handle), "cuMemsetD32Async_exl3_prompt");
++
++            const dn_fn = if (pw.d == 6) e.prompt.down_w_mul1_k6 else e.prompt.down_w_mul1;
++            var da: launch_.Args = .{};
++            da.add(sc.xd);
++            da.add(l.down);
++            da.add(it_val.plan.items);
++            da.add(it_val.plan.counts);
++            da.add(it_val.plan.members);
++            da.add(l.svh_d);
++            da.add(wts_bf16);
++            da.add(partial_out);
++            da.add(i32d(w));
++            da.add(i32d(d));
++            da.add(i32d(slots));
++            da.add(@as(i32, -1));
++            try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(d / 256), .y = @intCast(p_items), .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &da);
++            return;
++        }
++        const max_chunk: usize = if (sc.z_rows > 0) sc.z_rows else sc.rows;
++        if (rows > max_chunk) {
++            var off: usize = 0;
++            while (off < rows) {
++                const c_rows = @min(rows - off, max_chunk);
++                const x_off = x + off * x_stride * 2;
++                const gp_off = if (global_pick != 0) global_pick + off * slots * 4 else 0;
++                const p_off = pick + off * slots * 4;
++                const w_off = wts_bf16 + off * slots * 2;
++                const y_off = partial_out + off * d * 4;
++                try e.runLocalWeightedChunk(s, l, x_off, x_stride, x_dtype, gp_off, base_expert, p_off, w_off, c_rows, y_off, sc, it);
++                off += c_rows;
++            }
++            return;
++        }
++        try e.runLocalWeightedChunk(s, l, x, x_stride, x_dtype, global_pick, base_expert, pick, wts_bf16, rows, partial_out, sc, it);
++    }
++
++    fn runLocalWeightedChunk(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, global_pick: u64, base_expert: u32, pick: u64, wts_bf16: u64, rows: usize, partial_out: u64, sc: Scratch, it: ?Items) !void {
++        const i32d = struct { fn f(v: usize) i32 { return @intCast(v); } }.f;
++        const d = l.dims;
++        const w = l.width;
++        const slots = sc.slots;
++        std.debug.assert(rows >= 1 and rows <= sc.rows);
++        std.debug.assert(slots >= 1 and slots <= 32);
++        std.debug.assert(l.experts >= 1 and l.experts <= 4096);
++        if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
++        const g_sk = try plan(d, w, true);
++        const d_sk = try downSk(w, d);
++        const p = rows * slots;
++        const maxu = @min(p, l.experts);
++        const items = it != null;
++        const tile: usize = if (items) it.?.tile else 16;
++        const wide = items and tile == 32;
++        if (wide) std.debug.assert(l.codebook == .mul1);
++        const nx = if (items) (p + tile - 1) / tile + l.experts else maxu;
++        const mtu: usize = if (items) 1 else (rows + 15) / 16;
++        const uids = if (items) it.?.plan.items else sc.ids;
++        const ucount = if (items) it.?.plan.counts else sc.count;
++        const members = if (items) it.?.plan.members else sc.members;
++        const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
++        const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
++        const cols: usize = if (wide) 64 else 128;
++        const std_a: i32 = if (items) 1 else 0;
++        const skip_a: i32 = if (items) i32d(l.experts) else -1;
++
++        if (items) {
++            const route_experts = if (it.?.reject_invalid) l.experts else l.experts + 1;
++            try it.?.router.route(s, pick, p, route_experts, tile, it.?.plan);
++        } else if (global_pick != 0 and l.experts <= 256) {
++            var a: launch_.Args = .{};
++            a.add(global_pick);
++            a.add(pick);
++            a.add(sc.ids);
++            a.add(sc.count);
++            a.add(sc.members);
++            a.add(i32d(rows));
++            a.add(i32d(slots));
++            a.add(i32d(base_expert));
++            a.add(i32d(l.experts));
++            a.add(i32d(rows));
++            try launch_.launch(e.group_local, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 }, .shared = @intCast(p * 4) }, s, &a);
++        } else {
++            var a: launch_.Args = .{};
++            a.add(pick);
++            a.add(sc.ids);
++            a.add(sc.count);
++            a.add(sc.members);
++            a.add(i32d(rows));
++            a.add(i32d(slots));
++            a.add(i32d(l.experts));
++            a.add(i32d(rows));
++            try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(p * 4) }, s, &a);
++        }
++
++        var r: launch_.Args = .{};
++        r.add(x);
++        r.add(i32d(x_stride));
++        r.add(@as(i32, @backingInt(x_dtype)));
++        r.add(pick);
++        r.add(l.suh_g);
++        r.add(l.suh_u);
++        r.add(sc.xg);
++        r.add(sc.xu);
++        r.add(i32d(d));
++        r.add(i32d(slots));
++        r.add(i32d(l.experts));
++        try e.launchRotIn(s, l, x, x_stride, p, d, &r);
++
++        var g: launch_.Args = .{};
++        g.add(sc.xg);
++        g.add(sc.xu);
++        g.add(l.gate);
++        g.add(l.up);
++        g.add(l.gate_k2);
++        g.add(l.up_k2);
++        g.add(uids);
++        g.add(ucount);
++        g.add(members);
++        g.add(sc.z);
++        g.add(i32d(d));
++        g.add(i32d(w));
++        g.add(i32d(p));
++        g.add(i32d(g_sk));
++        g.add(maxm_a);
++        g.add(i32d(slots));
++        g.add(i32d(nx));
++        g.add(@as(i32, 2));
++        g.add(i32d(l.gu_stride));
++        g.add(std_a);
++        g.add(skip_a);
++        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
++
++        var ep: launch_.Args = .{};
++        ep.add(sc.z);
++        ep.add(pick);
++        ep.add(l.svh_g);
++        ep.add(l.svh_u);
++        ep.add(l.suh_d);
++        ep.add(sc.xd);
++        ep.add(i32d(p));
++        ep.add(i32d(w));
++        ep.add(i32d(g_sk));
++        ep.add(i32d(l.experts));
++        ep.add(l.limit);
++        ep.add(l.act_mode);
++        if (l.act_mode == 3) for (l.caps) |c| ep.add(c);
++        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
++
++        var dn: launch_.Args = .{};
++        dn.add(sc.xd);
++        dn.add(sc.xd);
++        dn.add(l.down);
++        dn.add(l.down);
++        dn.add(l.down_k2);
++        dn.add(l.down_k2);
++        dn.add(uids);
++        dn.add(ucount);
++        dn.add(members);
++        dn.add(sc.z);
++        dn.add(i32d(w));
++        dn.add(i32d(d));
++        dn.add(i32d(p));
++        dn.add(i32d(d_sk));
++        dn.add(maxm_a);
++        dn.add(i32d(slots));
++        dn.add(i32d(nx));
++        dn.add(@as(i32, 1));
++        dn.add(@as(i32, 0));
++        dn.add(std_a);
++        dn.add(skip_a);
++        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / cols), .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
++
++        var lw: launch_.Args = .{};
++        lw.add(sc.z);
++        lw.add(pick);
++        lw.add(l.svh_d);
++        lw.add(wts_bf16);
++        lw.add(partial_out);
++        lw.add(i32d(p));
++        lw.add(i32d(d));
++        lw.add(i32d(d_sk));
++        lw.add(i32d(l.experts));
++        lw.add(i32d(slots));
++        try launch_.launch(e.down_local_weighted, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &lw);
++    }
+ };
+ 
+ test "the plan matches experts.py's for known shapes" {
+diff --git a/zig/src/cuda/exl3_prompt.zig b/zig/src/cuda/exl3_prompt.zig
+index a9733bf0..0c66a5c8 100644
+--- a/zig/src/cuda/exl3_prompt.zig
++++ b/zig/src/cuda/exl3_prompt.zig
+@@ -78,6 +78,10 @@ pub const Kernels = struct {
+     down_k6: Function, // 3-bit down, down's arguments
+     gateup_m: [3]Function, // mixed widths at 2, 3 and 4 bits: gateup's arguments, then the per-expert widths
+     down_m: [3]Function,
++    gateup_mul1: Function,
++    gateup_mul1_k6: Function,
++    down_w_mul1: Function,
++    down_w_mul1_k6: Function,
+     pub fn resolve(mod: Module) !Kernels {
+         return .{
+             .rotate = try mod.function("tf_exl3_prompt_rotate"),
+@@ -87,6 +91,10 @@ pub const Kernels = struct {
+             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
+             .gateup_m = .{ try mod.function("tf_exl3_prompt_gu_m4"), try mod.function("tf_exl3_prompt_gu_m6"), try mod.function("tf_exl3_prompt_gu_m8") },
+             .down_m = .{ try mod.function("tf_exl3_prompt_down_m4"), try mod.function("tf_exl3_prompt_down_m6"), try mod.function("tf_exl3_prompt_down_m8") },
++            .gateup_mul1 = try mod.function("tf_exl3_prompt_gu_mul1_k8"),
++            .gateup_mul1_k6 = try mod.function("tf_exl3_prompt_gu_mul1_k6"),
++            .down_w_mul1 = try mod.function("tf_exl3_prompt_down_w_mul1_k8"),
++            .down_w_mul1_k6 = try mod.function("tf_exl3_prompt_down_w_mul1_k6"),
+         };
+     }
+     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
+@@ -104,7 +112,12 @@ pub const Kernels = struct {
+         } else {
+             var args: launch.Args = .{};
+             inline for (.{ x, i(stride), @as(i32, @backingInt(ex.DType.bf16)), picks, l.suh_g, l.suh_u, sc.xg, sc.xu, i(l.dims), i(sc.slots), i(l.experts) }) |v| args.add(v);
+-            try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
++            if (e.rot_in_fused != null and (l.dims % 128) == 0 and (stride & 3) == 0 and (x & 7) == 0 and (l.suh_g & 7) == 0 and (l.suh_u & 7) == 0) {
++                const nwarps: u32 = @intCast(@min(@as(usize, 16), l.dims / 128));
++                try launch.launch(e.rot_in_fused.?, .{ .grid = .{ .x = @intCast(pairs), .y = 1, .z = 1 }, .block = .{ .x = nwarps * 32 } }, s, &args);
++            } else {
++                try launch.launch(e.rot_in, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / 128), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
++            }
+         }
+         const items = grouped.maxItems(pairs, count, tile);
+         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };

@@ -1,0 +1,362 @@
+# Qwen4 CUDA Vision tower bridge (model.visual.*)
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Connects upstream vision/qwen_cuda.zig to Qwen4 CUDA with native image embedding splice and --vision runtime flag.
+# Files (3): zig/src/vision/qwen_cuda.zig, zig/src/native/qwen4_cuda_vision.zig, zig/src/native/qwen4_cuda.zig
+#   Includes per-image capPatches in fixed-share mode and host-backed slot rows (0.95 GiB GPU0).
+
+diff --git a/zig/src/native/qwen4_cuda.zig b/zig/src/native/qwen4_cuda.zig
+index 9c7e4b27..4a28dafd 100644
+--- a/zig/src/native/qwen4_cuda.zig
++++ b/zig/src/native/qwen4_cuda.zig
+@@ -10,6 +10,7 @@ const P = struct {
+     const Self = @This();
+     pub const Engine = F.engine.Engine(G);
+     pub const Drawer = F.cuda_draw.Drawer(C, L, B);
++    pub const Vision = @import("qwen4_cuda_vision.zig").Vision;
+     pub const DraftKernels = F.cuda_dflash2_kernels.Kernels(C);
+     pub fn draftKernelBytes() usize {
+         return F.cuda_dflash2_kernels.device_bytes;
+@@ -59,7 +60,7 @@ const P = struct {
+     }
+     const Loader = struct {
+         pub fn load(_: @This(), a: std.mem.Allocator, b: *B, c: *const F.Config, problem: *F.Problem) !G {
+-            var g = try G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple }, .hf);
++            var g = try G.load(a, b, c, problem, .{ .projection = C.kernels.qwen4_projection, .hc_scalar = C.kernels.qwen4_hc, .hc = if (c.hidden == 2048) C.kernels.flashnext_hc_qwen4 else C.kernels.flashnext_hc, .gdn = C.kernels.qwen4_gdn, .attention = C.kernels.flashnext_attn, .batch = C.kernels.flashnext_batch, .ple = C.kernels.qwen4_ple }, .hf);
+             // TF_PLE_READAHEAD=0 reads PLE rows unadvised; the startup check refuses text other than 0 or 1
+             g.ple_readahead = @import("sys").environment.read(bool, "TF_PLE_READAHEAD", true) catch true;
+             if (F.profile.requested()) |every| g.profile = .{ .every = every };
+@@ -73,6 +74,12 @@ const P = struct {
+         return Drawer.load(&p.storage, vocab, rows, streams, C.kernels.sample, C.kernels.torch_argmax);
+     }
+     /// --drafter's DFlash2 kernels on the engine's stream; Inkling's images lend top-16 and tiled multi-row bf16 dots.
++    pub fn visionBytes(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !u64 {
++        return Vision.planBytes(a, io, dir, hidden, slots, vo, prob);
++    }
++    pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !*Vision {
++        return Vision.open(a, io, &p.driver, &p.context, p.storage.stream, dir, hidden, slots, vo, prob);
++    }
+     pub fn draftKernels(p: *Self, a: std.mem.Allocator) !*DraftKernels {
+         return DraftKernels.load(a, &p.storage, .{ .draft = C.kernels.qwen4_dflash2, .topk = C.kernels.inkling2_dflash2, .rows = C.kernels.inkling2_rows });
+     }
+diff --git a/zig/src/native/qwen4_cuda_vision.zig b/zig/src/native/qwen4_cuda_vision.zig
+new file mode 100644
+index 00000000..12796ffa
+--- /dev/null
++++ b/zig/src/native/qwen4_cuda_vision.zig
+@@ -0,0 +1,262 @@
++//! Qwen4 CUDA vision (--vision): shared Qwen-VL CUDA tower, single-image GPU staging, Host-RAM per-slot rows, and 3D M-RoPE frames.
++const std = @import("std");
++const C = @import("cuda");
++const Api = @import("engine_api");
++const L = @import("lanes");
++const F = @import("qwen4").family;
++const vl = @import("core").qwen_vl;
++const QV = @import("qwen_vision");
++
++const G = F.cuda_gpu.Gpu(C);
++const E = F.engine.Engine(G);
++const D = F.cuda_draw.Drawer(C, L, G.Storage);
++const Adapter = F.lanes_adapter.Adapter(E, D, L);
++const VisionSpan = E.State.VisionSpan;
++const StateVision = E.State.Vision;
++
++const SlotBuf = struct {
++    host_rows: []u8 = &.{},
++    spans: std.ArrayList(VisionSpan) = .empty,
++    pos3: []i32 = &.{},
++};
++
++pub const Vision = struct {
++    gpa: std.mem.Allocator,
++    io: std.Io,
++    context: *const C.Context,
++    c: vl.Config,
++    tower_cfg: QV.Config,
++    tower: *QV.Tower,
++    stage_out: C.DeviceBuffer,
++    stage_cap_tokens: u32,
++    slots: []SlotBuf,
++    capacity: u32,
++    max_images: u32,
++    image_share: @FieldType(Api.Vision, "image_share"),
++    markers: [3]u32,
++
++    /// Maximum visual tokens a single tower.encode call can emit under this share mode.
++    fn singleImageCapTokens(o: Api.VisionOpen) u32 {
++        const per_img: u32 = switch (o.image_share) {
++            .fixed => if (o.max_images > 0) @max(@as(u32, 1), o.image_tokens / o.max_images) else o.image_tokens,
++            .request => o.image_tokens,
++        };
++        const tower_max: u32 = @intCast(QV.max_patches / (QV.merge * QV.merge));
++        return @max(@as(u32, 64), @min(per_img, tower_max));
++    }
++
++    fn capPatches(o: Api.VisionOpen) usize {
++        return @max(@as(usize, 256), @min(QV.max_patches, @as(usize, singleImageCapTokens(o)) * (QV.merge * QV.merge)));
++    }
++
++    fn loadSettings(a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, o: Api.VisionOpen, p: *F.Problem) !QV.Settings {
++        const settings = (QV.Settings.read(a, io, dir) catch {
++            return p.reject("--vision: unsupported vision_config or processor config");
++        }) orelse return p.reject("--vision: checkpoint has no vision_config");
++        if (settings.tower.out_hidden != hidden) return p.reject("--vision: vision out_hidden_size does not match model hidden_size");
++        if (o.image_tokens == 0) return p.reject("--vision: image token budget too small");
++        return settings;
++    }
++
++    pub fn planBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, _: usize, o: Api.VisionOpen, p: *F.Problem) !u64 {
++        var arena: std.heap.ArenaAllocator = .init(gpa);
++        defer arena.deinit();
++        const settings = try loadSettings(arena.allocator(), io, dir, hidden, o, p);
++        const cap_p = capPatches(o);
++        const tower_bytes = QV.Tower.weightBytes(settings.tower) + QV.Tower.scratchBytes(settings.tower, cap_p);
++        const stage_bytes = try std.math.mul(usize, singleImageCapTokens(o), hidden * 2);
++        return try std.math.add(usize, tower_bytes, stage_bytes);
++    }
++
++    pub fn open(
++        gpa: std.mem.Allocator,
++        io: std.Io,
++        driver: *const C.Driver,
++        context: *const C.Context,
++        stream: C.Stream,
++        dir: []const u8,
++        hidden: usize,
++        slot_count: usize,
++        o: Api.VisionOpen,
++        p: *F.Problem,
++    ) !*Vision {
++        var arena: std.heap.ArenaAllocator = .init(gpa);
++        defer arena.deinit();
++        const settings = try loadSettings(arena.allocator(), io, dir, hidden, o, p);
++        const c = settings.processor;
++        const tc = settings.tower;
++        const stage_cap = singleImageCapTokens(o);
++        const cap_p = capPatches(o);
++
++        try context.makeCurrent();
++        const v = try gpa.create(Vision);
++        errdefer gpa.destroy(v);
++
++        const tower = try QV.Tower.loadWithMaxPatches(gpa, io, driver, stream, dir, tc, cap_p);
++        errdefer tower.deinit();
++
++        const stage_bytes = @as(usize, stage_cap) * hidden * 2;
++        var stage_out = try C.DeviceBuffer.alloc(driver, stage_bytes);
++        errdefer stage_out.free();
++
++        const slots = try gpa.alloc(SlotBuf, slot_count);
++        errdefer gpa.free(slots);
++        for (slots) |*sb| sb.* = .{};
++        v.* = .{
++            .gpa = gpa,
++            .io = io,
++            .context = context,
++            .c = c,
++            .tower_cfg = tc,
++            .tower = tower,
++            .stage_out = stage_out,
++            .stage_cap_tokens = stage_cap,
++            .slots = slots,
++            .capacity = o.image_tokens,
++            .max_images = o.max_images,
++            .image_share = o.image_share,
++            .markers = .{ c.vision_start, c.image_token, c.vision_end },
++        };
++        const total_gib = @as(f64, @floatFromInt(tower.arena.len + stage_bytes)) / (1 << 30);
++        std.log.info("Qwen4 CUDA vision: tower loaded ({d:.2} GiB GPU0: cap={d} tok/img, budget={d} tok/req, max_images={d}, share={s}, {d} host-backed slots)", .{
++            total_gib, stage_cap, o.image_tokens, o.max_images, @tagName(o.image_share), slot_count,
++        });
++        return v;
++    }
++
++    pub fn deinitDrained(v: *Vision) void {
++        v.context.makeCurrent() catch {};
++        for (v.slots) |*sb| {
++            if (sb.pos3.len > 0) v.gpa.free(sb.pos3);
++            if (sb.host_rows.len > 0) v.gpa.free(sb.host_rows);
++            sb.spans.deinit(v.gpa);
++        }
++        v.gpa.free(v.slots);
++        v.stage_out.free();
++        v.tower.deinit();
++        v.gpa.destroy(v);
++    }
++
++    pub fn offer(v: *Vision) Api.Vision {
++        return .{
++            .ctx = v,
++            .prepare = prepareImage,
++            .image_token = v.c.image_token,
++            .markers = &v.markers,
++            .image_tokens = v.capacity,
++            .max_images = v.max_images,
++            .image_share = v.image_share,
++            .explain = vl.geometry.problem,
++        };
++    }
++
++    pub fn hook(v: *Vision) Adapter.VisionHook {
++        return .{ .ctx = v, .encode = encodeSlot, .release = releaseSlot };
++    }
++
++    fn prepareImage(ctx: *anyopaque, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) anyerror!Api.PreparedImage {
++        const v: *Vision = @ptrCast(@alignCast(ctx));
++        const limit = @min(max_tokens, v.stage_cap_tokens);
++        const p = try vl.geometry.prepare(v.io, a, bytes, v.c, limit);
++        return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
++    }
++
++    fn releaseSlot(ctx: *anyopaque, slot_idx: usize) void {
++        const v: *Vision = @ptrCast(@alignCast(ctx));
++        if (slot_idx >= v.slots.len) return;
++        const sb = &v.slots[slot_idx];
++        if (sb.pos3.len > 0) {
++            v.gpa.free(sb.pos3);
++            sb.pos3 = &.{};
++        }
++        if (sb.host_rows.len > 0) {
++            v.gpa.free(sb.host_rows);
++            sb.host_rows = &.{};
++        }
++        sb.spans.clearRetainingCapacity();
++    }
++
++    fn encodeSlot(ctx: *anyopaque, s: *L.Stream, slot_idx: usize) anyerror!StateVision {
++        const v: *Vision = @ptrCast(@alignCast(ctx));
++        if (slot_idx >= v.slots.len) return error.Qwen4NoStreamSlot;
++        releaseSlot(ctx, slot_idx);
++        try v.context.makeCurrent();
++        const sb = &v.slots[slot_idx];
++        const merge = v.c.merge;
++        const width: usize = v.c.out_hidden;
++        const row_stride = width * 2;
++        const skip_before: usize = if (s.reuse.saved != null) s.reuse.at else 0;
++
++        // First pass: validate image spans and count rows that actually need encoding (after prefix-cache hit).
++        var needed_rows: u32 = 0;
++        var check_end: usize = 0;
++        for (s.images) |img| {
++            if (img.gh % merge != 0 or img.gw % merge != 0) return error.ImageGrid;
++            const mh = img.gh / merge;
++            const mw = img.gw / merge;
++            if (img.tokens == 0 or img.tokens != mh * mw) return error.ImageGrid;
++            if (@as(usize, img.at) + img.tokens > s.prompt_len or img.at < check_end) return error.ImageOutOfPrompt;
++            if (img.tokens > v.stage_cap_tokens) return error.ImageTooLarge;
++            const img_end = @as(usize, img.at) + img.tokens;
++            if (img_end > skip_before) {
++                if (needed_rows + img.tokens > v.capacity) return error.ImageTooLarge;
++                needed_rows += img.tokens;
++            }
++            check_end = img_end;
++        }
++        if (check_end == 0 or check_end > std.math.maxInt(i32)) return error.ImageOutOfPrompt;
++
++        if (needed_rows > 0) {
++            sb.host_rows = try v.gpa.alloc(u8, @as(usize, needed_rows) * row_stride);
++        }
++        errdefer {
++            if (sb.host_rows.len > 0) {
++                v.gpa.free(sb.host_rows);
++                sb.host_rows = &.{};
++            }
++            sb.spans.clearRetainingCapacity();
++        }
++
++        var row: u32 = 0;
++        for (s.images) |img| {
++            const img_end = @as(usize, img.at) + img.tokens;
++            if (img_end > skip_before) {
++                const grids = [_]QV.Grid{.{ .h = img.gh, .w = img.gw }};
++                try v.tower.encode(img.pixels, &grids, v.stage_out.ptr);
++                const nbytes = @as(usize, img.tokens) * row_stride;
++                try v.stage_out.download(0, sb.host_rows[@as(usize, row) * row_stride ..][0..nbytes]);
++                try sb.spans.append(v.gpa, .{ .at = img.at, .n = img.tokens, .row = row });
++                row += img.tokens;
++            }
++        }
++
++        const pos3 = try v.gpa.alloc(i32, check_end * 3);
++        errdefer v.gpa.free(pos3);
++        var cur: i64 = 0;
++        var pos: usize = 0;
++        for (s.images) |img| {
++            const mh: i64 = @intCast(img.gh / merge);
++            const mw: i64 = @intCast(img.gw / merge);
++            while (pos < img.at) : (pos += 1) {
++                @memset(pos3[pos * 3 ..][0..3], @intCast(cur));
++                cur += 1;
++            }
++            for (0..img.tokens) |k| {
++                const r_idx: i64 = @intCast(k / @as(usize, @intCast(mw)));
++                const c_idx: i64 = @intCast(k % @as(usize, @intCast(mw)));
++                pos3[(pos + k) * 3 ..][0..3].* = .{ @intCast(cur), @intCast(cur + r_idx), @intCast(cur + c_idx) };
++            }
++            pos += img.tokens;
++            cur += @max(mh, mw);
++        }
++        sb.pos3 = pos3;
++        return .{
++            .rows = v.stage_out,
++            .host_rows = sb.host_rows,
++            .spans = sb.spans.items,
++            .pos3 = pos3,
++            .frame_end = @intCast(check_end),
++            .delta = @intCast(cur - @as(i64, @intCast(check_end))),
++        };
++    }
++};
+diff --git a/zig/src/vision/qwen_cuda.zig b/zig/src/vision/qwen_cuda.zig
+index 44f8fc2a..97d1c610 100644
+--- a/zig/src/vision/qwen_cuda.zig
++++ b/zig/src/vision/qwen_cuda.zig
+@@ -227,26 +227,32 @@ pub const Tower = struct {
+     fc2_w: u64 = 0,
+     fc2_b: u64 = 0,
+     inv: u64 = 0,
++    cap_patches: usize = max_patches,
+ 
+     /// The checkpoint's vision tensors (bf16) on stream `s`; the patch convolution's weight as [C, T, y, x] rows.
+     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config) !*Tower {
++        return loadWithMaxPatches(gpa, io, d, s, dir, c, max_patches);
++    }
++
++    pub fn loadWithMaxPatches(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config, cap_p: usize) !*Tower {
++        const capped = @max(@as(usize, 256), @min(max_patches, cap_p));
+         const t = try gpa.create(Tower);
+         errdefer gpa.destroy(t);
+-        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined };
++        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined, .cap_patches = capped };
+         t.lib = try lt.Library.open();
+         errdefer t.lib.close();
+         t.mod = try cuda.Module.load(d, cuda.kernels.qwen_vision);
+         errdefer t.mod.unload();
+         inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
+         if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
+-        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
++        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, capped));
+         errdefer t.arena.free();
+         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
+         try weights.load(gpa, io, dir, c, t);
+         var inv: [72 / 4]f32 = undefined;
+         invFreq(inv[0 .. c.headDim() / 4], c.headDim());
+         t.inv = try t.put(std.mem.sliceAsBytes(inv[0 .. c.headDim() / 4]));
+-        t.scratch = try t.take(scratchBytes(c, max_patches));
++        t.scratch = try t.take(scratchBytes(c, capped));
+         return t;
+     }
+ 
+@@ -361,7 +367,8 @@ pub const Tower = struct {
+             at += len;
+         }
+         var cur: u64 = t.scratch;
+-        const end = t.scratch + scratchBytes(c, max_patches);
++        if (n > t.cap_patches) return error.BadImagePatches;
++        const end = t.scratch + scratchBytes(c, t.cap_patches);
+         const take_ = struct {
+             fn f(p: *u64, len: usize) u64 {
+                 const r = p.*;
