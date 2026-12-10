@@ -1,7 +1,24 @@
 #!/usr/bin/env bash
 # Shared configuration for Qwen4-35B-A3B-EXL3-SM86 (v1.0, patched TensorFold for sm_86, 2 or 4 GPUs).
-# Override via environment variables or a local .env file.
-[[ -f "$(dirname "${BASH_SOURCE[0]}")/../.env" ]] && source "$(dirname "${BASH_SOURCE[0]}")/../.env"
+# Override via environment variables or a local .env file (CLI env vars always win over .env).
+_ENV_FILE="$(dirname "${BASH_SOURCE[0]}")/../.env"
+if [[ -f "$_ENV_FILE" ]]; then
+  declare -A _CALLER_ENV=()
+  while IFS= read -r _k; do
+    [[ "$_k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    case "$_k" in
+      _*|BASH*|EUID|UID|PPID|SHLVL|PWD|OLDPWD|IFS|OPTIND|OPTARG|HOSTNAME|HOSTTYPE|OSTYPE|MACHTYPE|SHELLOPTS|BASHOPTS) continue ;;
+    esac
+    _CALLER_ENV["$_k"]="${!_k}"
+  done < <(compgen -e)
+  # shellcheck disable=SC1090
+  source "$_ENV_FILE"
+  for _k in "${!_CALLER_ENV[@]}"; do
+    printf -v "$_k" '%s' "${_CALLER_ENV[$_k]}" 2>/dev/null || true
+  done
+  unset _CALLER_ENV _k
+fi
+unset _ENV_FILE
 
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
 TF_REF="${TF_REF:-d0a52a25}"
@@ -74,8 +91,11 @@ if [[ -z "${SPLIT:-}" ]]; then
 fi
 
 SERVED_NAME="${SERVED_NAME:-Qwen4-35B-A3B-EXL3-${BPW}bpw}"
-HOST="${HOST:-0.0.0.0}"
+HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8899}"
+TENSORFOLD_API_KEY="${TENSORFOLD_API_KEY:-}"
+TENSORFOLD_API_KEY_FILE="${TENSORFOLD_API_KEY_FILE:-}"
+METRICS_OPEN="${METRICS_OPEN:-0}"
 if [[ -z "${CONTEXT:-}" ]]; then
   case "${RANKS}:${BPW}" in
     2:3.5|2:3.50) CONTEXT="65536" ;;
