@@ -1,12 +1,3 @@
-# Lanes adapter, kv_pool reclaim, admission control, and native HTTP host
-#
-# Modified by palmfuture, 2026
-# License: Original additions/modifications under Apache-2.0 (see LICENSE);
-#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
-# Base: ashhart/TensorFold @ d0a52a25
-# Scope: Connects Paged+Vision Prefix Cache, ThaiGuardV2.2, kv_pool reclaim, admission sizing, and --vision/--prompt-cache-gib into the native server host.
-# Files (3): zig/src/families/qwen4/lanes_adapter.zig, zig/src/families/qwen4/native_admission.zig, zig/src/families/qwen4/native_host.zig
-
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
 index d58eddc9..2c86d8ce 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
@@ -449,7 +440,7 @@ index 9a0f9e65..daaf6d1c 100644
      return scratch;
  }
 diff --git a/zig/src/families/qwen4/native_host.zig b/zig/src/families/qwen4/native_host.zig
-index dafcd3fd..ace305f9 100644
+index dafcd3fd..09f395d8 100644
 --- a/zig/src/families/qwen4/native_host.zig
 +++ b/zig/src/families/qwen4/native_host.zig
 @@ -7,7 +7,7 @@ pub fn refusal(o: anytype) ?[]const u8 {
@@ -461,7 +452,67 @@ index dafcd3fd..ace305f9 100644
      if (o.kv8) return "Qwen4: --kv-cache fp8 is unsupported; the exact cache stores bf16";
      if (o.prompt_int8) return "Qwen4: --prompt-precision int8 is unsupported; activations stay bf16";
      if (o.precision) |p| if (p != .full) return "Qwen4: --precision checkpoint is unsupported; use full for bf16 activations";
-@@ -64,7 +64,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -25,6 +25,59 @@ pub fn refusalFor(o: anytype, backend: @import("native_admission.zig").Backend)
+     if (o.prompt_cache_gib) |g| if (!std.math.isFinite(g) or g < 0 or g >= 0x1p34) return "Qwen4: --prompt-cache-gib must be a finite nonnegative budget";
+     return null;
+ }
++pub const PagedReclaimCandidate = struct {
++    idx: usize,
++    superseded: bool,
++    intermediate: bool,
++    rewind: bool,
++    used: u64,
++};
++
++/// Single-pass victim selector preserving TensorFold's eviction priority:
++/// superseded non-intermediate -> superseded intermediate -> oldest non-rewind -> oldest rewind.
++pub const PagedReclaimPicker = struct {
++    best_sup: ?usize = null,
++    best_sup_used: u64 = 0,
++    best_rung: ?usize = null,
++    best_rung_used: u64 = 0,
++    oldest: ?usize = null,
++    oldest_used: u64 = 0,
++    oldest_rewind: bool = false,
++
++    pub fn consider(self: *PagedReclaimPicker, c: PagedReclaimCandidate) void {
++        if (self.oldest == null or (if (c.rewind != self.oldest_rewind) self.oldest_rewind else c.used < self.oldest_used)) {
++            self.oldest = c.idx;
++            self.oldest_used = c.used;
++            self.oldest_rewind = c.rewind;
++        }
++        if (!c.superseded or c.rewind) return;
++        if (c.intermediate) {
++            if (self.best_rung == null or c.used < self.best_rung_used) {
++                self.best_rung = c.idx;
++                self.best_rung_used = c.used;
++            }
++        } else {
++            if (self.best_sup == null or c.used < self.best_sup_used) {
++                self.best_sup = c.idx;
++                self.best_sup_used = c.used;
++            }
++        }
++    }
++
++    pub fn pick(self: *const PagedReclaimPicker) ?usize {
++        return self.best_sup orelse self.best_rung orelse self.oldest;
++    }
++};
++
++/// True when `ids` contains at least one page that is not currently leased by an active stream.
++/// If every page in a snapshot is actively leased, evicting that snapshot frees 0 pages.
++pub fn hasUnleasedPage(leased: []const u32, ids: []const u32) bool {
++    for (ids) |id| {
++        if (id < leased.len and leased[id] == 0) return true;
++    }
++    return false;
++}
++
+ /// The MTP head's draft cap per round when --mtp-drafts is not given.
+ pub const default_mtp_depth: u32 = 4;
+ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -64,7 +117,11 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
          config_ready: bool = false,
          core_ready: bool = false,
          started: bool = false,
@@ -473,7 +524,7 @@ index dafcd3fd..ace305f9 100644
          var retained: ?*Self = null;
          var mutex: std.atomic.Mutex = .unlocked;
          fn lock() void {
-@@ -122,7 +126,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -122,7 +179,10 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
              h.p = try P.open(a, io, o);
              const platform = h.p.?;
              const room = try platform.room(a, io);
@@ -485,7 +536,7 @@ index dafcd3fd..ace305f9 100644
              if (cache > room) {
                  if (@hasDecl(P, "fitHint")) P.fitHint(a, io, o, &c, room, p);
                  return error.Qwen4PathDoesNotFit;
-@@ -140,9 +147,17 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -140,9 +200,17 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  } else null
              else
                  null;
@@ -504,7 +555,7 @@ index dafcd3fd..ace305f9 100644
                  const vis_bytes: u64 = if (comptime has_vision and @hasDecl(P, "visionBytes"))
                      if (o.vision) |vo| try platform.visionBytes(a, io, o.dir, c.hidden, streams, vo, p) else 0
                  else
-@@ -157,7 +172,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -157,7 +225,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  }
                  const pinned: u64 = if (mode == .host) if (@hasDecl(P, "pinnedRoom")) platform.pinnedRoom(a, io) catch return p.reject("--embedding-residency host: available host memory cannot be measured") else 0 else 0;
                  const shared_pool = if (mode == .host) if (@hasDecl(P, "sharedPool")) try platform.sharedPool() else false else false;
@@ -513,7 +564,7 @@ index dafcd3fd..ace305f9 100644
                  h.e = E.open(a, io, o.dir, &platform.storage, options, p, platform.loader()) catch |err| {
                      if (err == error.Qwen4PathDoesNotFit) {
                          if (@hasDecl(P, "fitHint")) if (o.lanes_fixed or streams == 1) P.fitHint(a, io, o, &c, room, p);
-@@ -171,6 +186,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -171,6 +239,9 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
              if (e.mapped_selection) |selection| cache = selection.cache;
              h.d = try platform.drawer(a, e.c.vocab, e.plan.rows, e.o.streams);
              h.drawer_ready = true;
@@ -523,7 +574,7 @@ index dafcd3fd..ace305f9 100644
              h.adapter = try A.init(a, e, &h.d);
              h.adapter_ready = true;
              var vision_offer: ?Api.Vision = null;
-@@ -181,7 +199,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -181,7 +252,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  vision_offer = h.vis.?.offer();
              }
              h.hooks = .{ .adapter = &h.adapter };
@@ -532,7 +583,7 @@ index dafcd3fd..ace305f9 100644
              h.store_ready = true;
              if (o.keep) |n| h.store.most = @intCast(n);
              var facts = h.adapter.facts();
-@@ -197,34 +215,88 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -197,34 +268,88 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  backend = h.wrap.backend();
              };
              // A pack's own MTP head drafts by default; without one (or refused by name) copied drafts remain.
@@ -630,7 +681,7 @@ index dafcd3fd..ace305f9 100644
              try h.host.start();
              h.started = true;
              if (e.mapped_selection) |selection| if (selection.reduced or selection.reserve_unmet) {
-@@ -239,6 +311,51 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -239,6 +364,98 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
              const b = if (h.bound) |*b| b else return 0;
              return Dflash.deviceBytes(&b.graph, streams);
          }
@@ -644,19 +695,73 @@ index dafcd3fd..ace305f9 100644
 +            };
 +            return e.gpu.fitsPaged(free_mask, prompt, max_tokens, e.o.capacity, e.o.window);
 +        }
++        fn entryExtended(store: anytype, e: anytype) bool {
++            if (!store.links_lost) {
++                for (e.ext.items) |o| {
++                    if (!o.expired and (!e.rewind or o.born > e.born)) return true;
++                }
++                return false;
++            }
++            for (store.entries.items) |o| {
++                if (!o.expired and o != e and (o.born > e.born or (o.born == e.born and !e.rewind)) and
++                    o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens))
++                {
++                    return true;
++                }
++            }
++            return false;
++        }
++        fn reclaimPagedPool(h: *Self, pool: anytype, need: usize, target_idx_rank: ?usize) bool {
++            if (pool.available() >= need) return true;
++            const c = pool.census();
++            // Never evict cached states if the pool cannot fit `need` even after freeing all non-leased pages.
++            if (c.total -| c.leased -| c.promised -| c.pending < need) return false;
++            if (comptime !@hasDecl(E.Gpu, "PagedSnap")) {
++                const Left = struct {
++                    pool: @TypeOf(pool),
++                    need: usize,
++                    pub fn fits(self: @This()) bool {
++                        return self.pool.available() >= self.need;
++                    }
++                };
++                return h.store.giveBack(null, &.{}, Left{ .pool = pool, .need = need });
++            }
++            h.store.collectExpired();
++            while (pool.available() < need) {
++                var picker: PagedReclaimPicker = .{};
++                for (h.store.entries.items, 0..) |e, i| {
++                    if (e.borrowers > 0 or e.spill_pins > 0) continue;
++                    if (h.store.reservation_guard) |g| if (g.protects(&h.store, e)) continue;
++                    const psnap: *const E.Gpu.PagedSnap = @ptrCast(@alignCast(e.saved));
++                    if (psnap.full_pages == 0) continue;
++                    if (target_idx_rank) |rk| {
++                        if (psnap.idx_rank != rk) continue;
++                        if (!hasUnleasedPage(pool.leased, psnap.idx_ids)) continue;
++                    } else {
++                        if (!hasUnleasedPage(pool.leased, psnap.kv_ids)) continue;
++                    }
++                    const rewind = !e.expired and h.store.active_rewind_at > 0 and e.at == h.store.active_rewind_at;
++                    const superseded = !e.shared and !e.branched and !rewind and entryExtended(&h.store, e);
++                    picker.consider(.{
++                        .idx = i,
++                        .superseded = superseded,
++                        .intermediate = e.intermediate,
++                        .rewind = rewind,
++                        .used = e.used,
++                    });
++                }
++                const victim = picker.pick() orelse return false;
++                h.store.remove(victim);
++                h.store.counts.evicted += 1;
++            }
++            return true;
++        }
 +        fn reclaimKvPool(ctx: *anyopaque, need: usize) bool {
 +            const h: *Self = @ptrCast(@alignCast(ctx));
 +            const e = h.e orelse return false;
 +            if (comptime !@hasDecl(E.Gpu, "kvPoolPtr")) return false;
 +            const kvp = e.gpu.kvPoolPtr() orelse return false;
-+            const Left = struct {
-+                pool: *@TypeOf(kvp.*),
-+                need: usize,
-+                pub fn fits(self: @This()) bool {
-+                    return self.pool.available() >= self.need;
-+                }
-+            };
-+            return h.store.giveBack(null, &.{}, Left{ .pool = kvp, .need = need });
++            return reclaimPagedPool(h, kvp, need, null);
 +        }
 +        fn reclaimIdxPool(ctx: *anyopaque, need: usize) bool {
 +            const rc: *IdxReclaimCtx = @ptrCast(@alignCast(ctx));
@@ -664,14 +769,7 @@ index dafcd3fd..ace305f9 100644
 +            const e = h.e orelse return false;
 +            if (comptime !@hasDecl(E.Gpu, "idxPoolPtr")) return false;
 +            const idxp = e.gpu.idxPoolPtr(rc.rank) orelse return false;
-+            const Left = struct {
-+                pool: *@TypeOf(idxp.*),
-+                need: usize,
-+                pub fn fits(self: @This()) bool {
-+                    return self.pool.available() >= self.need;
-+                }
-+            };
-+            return h.store.giveBack(null, &.{}, Left{ .pool = idxp, .need = need });
++            return reclaimPagedPool(h, idxp, need, rc.rank);
 +        }
 +        fn pagedRefuse(ctx: *anyopaque, prompt: u32, max_tokens: u32) ?[]const u8 {
 +            const h: *Self = @ptrCast(@alignCast(ctx));
@@ -682,7 +780,7 @@ index dafcd3fd..ace305f9 100644
          fn healthy(p: *anyopaque) bool {
              const h: *Self = @ptrCast(@alignCast(p));
              return h.e.?.healthy() and h.p.?.healthy();
-@@ -249,6 +366,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -249,6 +466,7 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  error.Qwen4TextOnly => "Qwen4 serves text only",
                  error.Qwen4LogprobsUnsupported => "Qwen4 logprobs are not available",
                  error.Qwen4EngineFailed => "Qwen4 stopped after a device failure; restart the engine",
@@ -690,7 +788,7 @@ index dafcd3fd..ace305f9 100644
                  else => null,
              };
          }
-@@ -280,6 +398,22 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+@@ -280,6 +498,22 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
                  h.wrap.deinit();
                  h.wrap_ready = false;
              }
@@ -713,3 +811,41 @@ index dafcd3fd..ace305f9 100644
              if (h.store_ready) {
                  h.store.deinit();
                  h.store_ready = false;
+@@ -323,3 +557,37 @@ pub fn Host(comptime P: type, comptime Api: type, comptime L: type) type {
+         }
+     };
+ }
++
++test "Qwen4 paged reclaim: picker priority and active-leased page filter" {
++    const t = std.testing;
++
++    // Superseded non-intermediate beats superseded intermediate and oldest live state.
++    var p1: PagedReclaimPicker = .{};
++    p1.consider(.{ .idx = 0, .superseded = false, .intermediate = false, .rewind = false, .used = 1 });
++    p1.consider(.{ .idx = 1, .superseded = true, .intermediate = true, .rewind = false, .used = 2 });
++    p1.consider(.{ .idx = 2, .superseded = true, .intermediate = false, .rewind = false, .used = 5 });
++    p1.consider(.{ .idx = 3, .superseded = true, .intermediate = false, .rewind = false, .used = 3 });
++    try t.expectEqual(@as(?usize, 3), p1.pick());
++
++    // Superseded intermediate beats live non-superseded states.
++    var p2: PagedReclaimPicker = .{};
++    p2.consider(.{ .idx = 10, .superseded = false, .intermediate = false, .rewind = false, .used = 1 });
++    p2.consider(.{ .idx = 11, .superseded = true, .intermediate = true, .rewind = false, .used = 9 });
++    try t.expectEqual(@as(?usize, 11), p2.pick());
++
++    // Non-rewind live state goes before rewind state even if rewind is older.
++    var p3: PagedReclaimPicker = .{};
++    p3.consider(.{ .idx = 20, .superseded = false, .intermediate = false, .rewind = true, .used = 1 });
++    p3.consider(.{ .idx = 21, .superseded = false, .intermediate = false, .rewind = false, .used = 50 });
++    try t.expectEqual(@as(?usize, 21), p3.pick());
++
++    // Empty picker returns null.
++    const p4: PagedReclaimPicker = .{};
++    try t.expectEqual(@as(?usize, null), p4.pick());
++
++    // hasUnleasedPage skips snapshots whose pages are 100% leased by active streams.
++    const leased = [_]u32{ 1, 2, 0, 1 };
++    try t.expect(!hasUnleasedPage(&leased, &.{ 0, 1, 3 }));
++    try t.expect(!hasUnleasedPage(&leased, &.{}));
++    try t.expect(hasUnleasedPage(&leased, &.{ 0, 2, 3 }));
++}

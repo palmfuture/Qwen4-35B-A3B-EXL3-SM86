@@ -1,12 +1,3 @@
-# CUDA driver ABI, context helpers, and cuBLASLt BF16 GEMM auto-tune
-#
-# Modified by palmfuture, 2026
-# License: Original additions/modifications under Apache-2.0 (see LICENSE);
-#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
-# Base: ashhart/TensorFold @ d0a52a25
-# Scope: Adds CUDA driver ABI bindings, peer-access/context helpers, and cuBLASLt BF16 GEMM workspace + algorithm auto-tuning.
-# Files (3): zig/src/cuda/abi.zig, zig/src/cuda/context.zig, zig/src/cuda/cublaslt.zig
-
 diff --git a/zig/src/cuda/abi.zig b/zig/src/cuda/abi.zig
 index 2204420a..790caef6 100644
 --- a/zig/src/cuda/abi.zig
@@ -41,7 +32,7 @@ index f7252a96..c8bdc480 100644
          try self.d.synchronize();
      }
 diff --git a/zig/src/cuda/cublaslt.zig b/zig/src/cuda/cublaslt.zig
-index b61f51e5..b9393ae4 100644
+index b61f51e5..16af332d 100644
 --- a/zig/src/cuda/cublaslt.zig
 +++ b/zig/src/cuda/cublaslt.zig
 @@ -3,6 +3,8 @@
@@ -92,7 +83,7 @@ index b61f51e5..b9393ae4 100644
 +            }
 +        }
 +        if (best_idx >= cnt_u) return error.NoAlgorithm;
-+        if (cnt_u > 1 and s.n >= 256 and a_ptr != 0 and b_ptr != 0 and c_ptr != 0 and c_ptr != a_ptr and c_ptr != b_ptr and ws_ptr != 0) {
++        if (cnt_u > 1 and s.n >= 256 and (s.n % 256) == 0 and a_ptr != 0 and b_ptr != 0 and c_ptr != 0 and c_ptr != a_ptr and c_ptr != b_ptr and ws_ptr != 0) {
 +            if (stream_mod.Event.init(drv, true)) |ev0_val| {
 +                var ev0 = ev0_val;
 +                defer ev0.deinit();
@@ -126,7 +117,7 @@ index b61f51e5..b9393ae4 100644
 +                        }
 +                    }
 +                    if (best_idx != 0 and h0_ms > 0.0) {
-+                        std.log.info("cublaslt-tune: m={d} n={d} k={d} ldc={d} picked #{d}/{d} ({d:.3}ms vs h0 {d:.3}ms)", .{ s.m, s.n, s.k, s.ldc, best_idx, cnt_u, best_ms / 3.0, h0_ms / 3.0 });
++                        std.log.debug("cublaslt-tune: m={d} n={d} k={d} ldc={d} picked #{d}/{d} ({d:.3}ms vs h0 {d:.3}ms)", .{ s.m, s.n, s.k, s.ldc, best_idx, cnt_u, best_ms / 3.0, h0_ms / 3.0 });
 +                    }
 +                } else |_| {}
 +            } else |_| {}

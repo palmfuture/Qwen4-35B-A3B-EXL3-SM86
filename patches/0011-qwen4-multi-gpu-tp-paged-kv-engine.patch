@@ -1,18 +1,9 @@
-# Qwen4 TP4/TP2+EP multi-GPU engine with Shared Paged NVFP4 KV & Prefix Cache
-#
-# Modified by palmfuture, 2026
-# License: Original additions/modifications under Apache-2.0 (see LICENSE);
-#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
-# Base: ashhart/TensorFold @ d0a52a25
-# Scope: Adds cuda_tp.zig and engine integration for 2x/4x GPU TP+EP execution, Multi-GPU CUDA Graphs, core.kv_pool Shared Paged NVFP4 KV, and Zero-Copy Paged Prefix Cache.
-# Files (2): zig/src/families/qwen4/cuda_tp.zig, zig/src/families/qwen4/engine.zig
-
 diff --git a/zig/src/families/qwen4/cuda_tp.zig b/zig/src/families/qwen4/cuda_tp.zig
 new file mode 100644
-index 00000000..624982b6
+index 00000000..8d5e0b34
 --- /dev/null
 +++ b/zig/src/families/qwen4/cuda_tp.zig
-@@ -0,0 +1,5348 @@
+@@ -0,0 +1,5595 @@
 +//! Real TP2 / TP4 sharding for Qwen4-35B-A3B EXL3 on CUDA (GDN, QSA, Shared Expert, HyperConnection).
 +const std = @import("std");
 +const cfg = @import("config.zig");
@@ -23,10 +14,156 @@ index 00000000..624982b6
 +
 +const max_world: usize = 8;
 +const max_subgraphs: usize = 16;
-+const max_lt_plans: usize = 32;
++const max_lt_pinned: usize = 64;
++const max_lt_plans: usize = 128;
 +const max_w8_bf16_elems: usize = 4_194_304;
 +const lt_ws_bytes: usize = 4 * 1024 * 1024;
 +const sc_cap_bytes: usize = 128 * 1024 * 1024;
++
++/// Canonical prefill/vision chunk widths eligible for live cuBLASLt autotuning and pinning.
++pub fn isCanonicalLtRows(rows: usize) bool {
++    return rows >= 256 and (rows % 256) == 0;
++}
++
++/// Two-tier cuBLASLt plan cache: canonical chunk widths are pinned (never evicted by variable tail chunks),
++/// while variable tail shapes use a bounded LRU table so hot shapes stay warm without thrashing.
++pub fn LtPlanCache(comptime Plan: type, comptime pinned_cap: usize, comptime dynamic_cap: usize) type {
++    return struct {
++        const Cache = @This();
++        pub const Entry = struct {
++            valid: bool = false,
++            rows: usize = 0,
++            n: usize = 0,
++            k: usize = 0,
++            out_stride: usize = 0,
++            last_used: u64 = 0,
++            gemm: Plan = undefined,
++        };
++
++        pinned: [pinned_cap]Entry = @splat(.{}),
++        pinned_len: usize = 0,
++        dynamic: [dynamic_cap]Entry = @splat(.{}),
++        clock: u64 = 0,
++
++        pub fn lookup(self: *Cache, rows: usize, n: usize, k: usize, out_stride: usize) ?*const Plan {
++            if (isCanonicalLtRows(rows)) {
++                for (self.pinned[0..self.pinned_len]) |*pl| {
++                    if (pl.valid and pl.rows == rows and pl.n == n and pl.k == k and pl.out_stride == out_stride) {
++                        return &pl.gemm;
++                    }
++                }
++            }
++            for (&self.dynamic) |*pl| {
++                if (pl.valid and pl.rows == rows and pl.n == n and pl.k == k and pl.out_stride == out_stride) {
++                    self.clock +|= 1;
++                    pl.last_used = self.clock;
++                    return &pl.gemm;
++                }
++            }
++            return null;
++        }
++
++        pub fn insert(self: *Cache, rows: usize, n: usize, k: usize, out_stride: usize, gemm: Plan) *const Plan {
++            if (isCanonicalLtRows(rows) and self.pinned_len < pinned_cap) {
++                const slot = &self.pinned[self.pinned_len];
++                self.pinned_len += 1;
++                slot.* = .{
++                    .valid = true,
++                    .rows = rows,
++                    .n = n,
++                    .k = k,
++                    .out_stride = out_stride,
++                    .last_used = 0,
++                    .gemm = gemm,
++                };
++                return &slot.gemm;
++            }
++            var victim: usize = 0;
++            var oldest_tick: u64 = std.math.maxInt(u64);
++            for (self.dynamic, 0..) |pl, i| {
++                if (!pl.valid) {
++                    victim = i;
++                    break;
++                }
++                if (pl.last_used < oldest_tick) {
++                    oldest_tick = pl.last_used;
++                    victim = i;
++                }
++            }
++            const slot = &self.dynamic[victim];
++            if (slot.valid) slot.gemm.deinit();
++            self.clock +|= 1;
++            slot.* = .{
++                .valid = true,
++                .rows = rows,
++                .n = n,
++                .k = k,
++                .out_stride = out_stride,
++                .last_used = self.clock,
++                .gemm = gemm,
++            };
++            return &slot.gemm;
++        }
++
++        pub fn deinit(self: *Cache) void {
++            for (self.pinned[0..self.pinned_len]) |*pl| {
++                if (pl.valid) {
++                    pl.gemm.deinit();
++                    pl.valid = false;
++                }
++            }
++            self.pinned_len = 0;
++            for (&self.dynamic) |*pl| {
++                if (pl.valid) {
++                    pl.gemm.deinit();
++                    pl.valid = false;
++                }
++            }
++            self.clock = 0;
++        }
++    };
++}
++
++pub const PagedSlotCandidate = struct {
++    slot_idx: usize,
++    is_pref: bool,
++    avail_now: usize,
++    avail_reclaim: usize,
++};
++
++/// Select the best free paged-KV slot:
++///   Tier 3: preferred cache-hit rank that fits (avoids cross-GPU idx copy and extra pages)
++///   Tier 2: any rank that fits immediately without evicting prompt-cache states
++///   Tier 1: any rank that fits with eviction, minimizing pages evicted (highest avail_now)
++///   Tier 0: fallback (highest avail_reclaim)
++pub fn selectPagedSlot(cands: []const PagedSlotCandidate, need: usize, shared_need: usize) ?usize {
++    var best_slot: ?usize = null;
++    var best_tier: u8 = 0;
++    var best_primary: usize = 0;
++    var best_secondary: usize = 0;
++    for (cands) |c| {
++        const tier: u8 = if (c.is_pref and c.avail_reclaim >= shared_need)
++            3
++        else if (c.avail_now >= need)
++            2
++        else if (c.avail_reclaim >= need)
++            1
++        else
++            0;
++        const primary: usize = if (tier == 0) c.avail_reclaim else c.avail_now;
++        const secondary: usize = c.avail_reclaim;
++        const better = (best_slot == null) or
++            (tier > best_tier) or
++            (tier == best_tier and (primary > best_primary or (primary == best_primary and secondary > best_secondary)));
++        if (better) {
++            best_slot = c.slot_idx;
++            best_tier = tier;
++            best_primary = primary;
++            best_secondary = secondary;
++        }
++    }
++    return best_slot;
++}
 +
 +fn align256(n: usize) usize {
 +    return (n + 255) / 256 * 256;
@@ -45,14 +182,6 @@ index 00000000..624982b6
 +        pub const max_ranks: usize = max_world;
 +
 +        const W8 = struct { w: u64 = 0, s: u64 = 0 };
-+        const LtPlan = struct {
-+            valid: bool = false,
-+            rows: usize = 0,
-+            n: usize = 0,
-+            k: usize = 0,
-+            out_stride: usize = 0,
-+            gemm: C.cublaslt.Gemm = undefined,
-+        };
 +        const GdnLayer = struct {
 +            qkv: W8 = .{},
 +            z: W8 = .{},
@@ -133,8 +262,7 @@ index 00000000..624982b6
 +            lt_handle: C.cublaslt.Handle = null,
 +            lt_ws: ?C.DeviceBuffer = null,
 +            w8_bf16_buf: ?C.DeviceBuffer = null,
-+            lt_plans: [max_lt_plans]LtPlan = @splat(.{}),
-+            lt_plan_next: usize = 0,
++            lt_cache: LtPlanCache(C.cublaslt.Gemm, max_lt_pinned, max_lt_plans) = .{},
 +            bf16_gemm_tc: C.Function,
 +            bf16_gemm_tc_32: ?C.Function = null,
 +            bf16_gemm_tc_m16: ?C.Function = null,
@@ -572,9 +700,7 @@ index 00000000..624982b6
 +        fn getLtPlan(s: *Self, r: *Rank, rows: usize, n: usize, k: usize, out_stride: usize, a_ptr: u64, b_ptr: u64, c_ptr: u64) ?*const C.cublaslt.Gemm {
 +            const lt = if (s.lt_lib) |*lib| lib else return null;
 +            if (r.lt_handle == null) return null;
-+            for (&r.lt_plans) |*pl| {
-+                if (pl.valid and pl.rows == rows and pl.n == n and pl.k == k and pl.out_stride == out_stride) return &pl.gemm;
-+            }
++            if (r.lt_cache.lookup(rows, n, k, out_stride)) |gemm| return gemm;
 +            const spec: C.cublaslt.Spec = .{
 +                .ta = .t,
 +                .tb = .n,
@@ -588,23 +714,12 @@ index 00000000..624982b6
 +                .ldb = @intCast(k),
 +                .ldc = @intCast(out_stride),
 +            };
-+            const use_tune = (!s.in_graph_capture and !s.mtp_capturing and rows >= 256 and r.lt_ws != null and c_ptr != 0 and c_ptr != a_ptr and c_ptr != b_ptr);
++            const use_tune = (!s.in_graph_capture and !s.mtp_capturing and isCanonicalLtRows(rows) and r.lt_ws != null and c_ptr != 0 and c_ptr != a_ptr and c_ptr != b_ptr);
 +            const gemm = (if (use_tune)
 +                C.cublaslt.Gemm.initTuned(lt, r.lt_handle, spec, lt_ws_bytes, r.ctx.d, a_ptr, b_ptr, c_ptr, r.lt_ws.?.ptr, r.stream)
 +            else
 +                C.cublaslt.Gemm.init(lt, r.lt_handle, spec, lt_ws_bytes)) catch return null;
-+            const slot = &r.lt_plans[r.lt_plan_next];
-+            if (slot.valid) slot.gemm.deinit();
-+            slot.* = .{
-+                .valid = true,
-+                .rows = rows,
-+                .n = n,
-+                .k = k,
-+                .out_stride = out_stride,
-+                .gemm = gemm,
-+            };
-+            r.lt_plan_next = (r.lt_plan_next + 1) % max_lt_plans;
-+            return &slot.gemm;
++            return r.lt_cache.insert(rows, n, k, out_stride, gemm);
 +        }
 +
 +        pub fn launchBf16Cublas(s: *Self, rk_idx: usize, x_addr: u64, w_addr: u64, y_addr: u64, rows: usize, n: usize, k: usize, out_stride: usize) !bool {
@@ -1749,12 +1864,7 @@ index 00000000..624982b6
 +            }
 +            for (0..s.world) |r| {
 +                s.ranks[r].ctx.makeCurrent() catch {};
-+                for (&s.ranks[r].lt_plans) |*lp| {
-+                    if (lp.valid) {
-+                        lp.gemm.deinit();
-+                        lp.valid = false;
-+                    }
-+                }
++                s.ranks[r].lt_cache.deinit();
 +                if (s.ranks[r].lt_ws) |*b| { b.free(); s.ranks[r].lt_ws = null; }
 +                if (s.ranks[r].w8_bf16_buf) |*b| { b.free(); s.ranks[r].w8_bf16_buf = null; }
 +                if (s.lt_lib) |*lt| {
@@ -2029,7 +2139,7 @@ index 00000000..624982b6
 +
 +        fn poolCapacityAfterReclaim(p: *const core.kv_pool.Pool) usize {
 +            const c = p.census();
-+            return c.total -| c.leased -| c.promised;
++            return c.total -| c.leased -| c.promised -| c.pending;
 +        }
 +
 +        pub fn fitsPaged(s: *const Self, free_mask: u128, prompt_rows: u32, max_tokens: u32, capacity: usize, window: usize) bool {
@@ -2066,34 +2176,30 @@ index 00000000..624982b6
 +            const need: usize = if (prompt_len == 0 and max_new == 0) 1 else @max(@as(usize, 1), s.pagesNeeded(cap_tok));
 +            const shared_need: usize = @max(@as(usize, 1), need -| shared_full_pages);
 +
-+            var best_i: ?usize = null;
-+            var best_score: usize = 0;
-+            var best_pref = false;
++            var cands: [128]PagedSlotCandidate = undefined;
++            var ncands: usize = 0;
 +            for (s.slots.items, 0..) |slot_st, i| {
 +                if ((free_mask & (@as(u128, 1) << @intCast(i))) == 0) continue;
++                if (ncands >= cands.len) break;
 +                const ip = &(s.idx_pools[slot_st.idx_rank].?);
-+                const avail_reclaim = poolCapacityAfterReclaim(ip);
-+                const is_pref = (pref_idx_rank != null and slot_st.idx_rank == pref_idx_rank.?);
-+                const req_here = if (is_pref) shared_need else need;
-+                if (is_pref and avail_reclaim >= req_here) {
-+                    if (!best_pref or ip.available() > best_score) {
-+                        best_i = i;
-+                        best_score = ip.available();
-+                        best_pref = true;
-+                    }
-+                } else if (!best_pref) {
-+                    if (best_i == null or avail_reclaim > best_score) {
-+                        best_i = i;
-+                        best_score = avail_reclaim;
-+                    }
-+                }
++                cands[ncands] = .{
++                    .slot_idx = i,
++                    .is_pref = (shared_full_pages > 0 and pref_idx_rank != null and slot_st.idx_rank == pref_idx_rank.?),
++                    .avail_now = ip.available(),
++                    .avail_reclaim = poolCapacityAfterReclaim(ip),
++                };
++                ncands += 1;
 +            }
-+            const sid = best_i orelse return error.Qwen4NoStreamSlot;
++            const sid = selectPagedSlot(cands[0..ncands], need, shared_need) orelse return error.Qwen4NoStreamSlot;
 +            const st = &s.slots.items[sid];
 +            const kv_need = if (shared_full_pages > 0) shared_need else need;
 +            const idx_need = if (pref_idx_rank != null and st.idx_rank == pref_idx_rank.? and shared_full_pages > 0) shared_need else need;
 +            const kvp = &(s.kv_pool.?);
 +            const idxp = &(s.idx_pools[st.idx_rank].?);
++            // Pre-flight both pools before promising so an impossible reservation never triggers side-effect evictions.
++            if (poolCapacityAfterReclaim(kvp) < kv_need or poolCapacityAfterReclaim(idxp) < idx_need) {
++                return error.LaneMemory;
++            }
 +            try kvp.promise(&st.kv_lease, kv_need);
 +            errdefer kvp.finish(&st.kv_lease);
 +            try idxp.promise(&st.idx_lease, idx_need);
@@ -4571,7 +4677,7 @@ index 00000000..624982b6
 +                        var off: usize = 0;
 +                        for (segs, 0..) |seg, si| {
 +                            const n = seg.tokens.len;
-+                            try s.runQsaSegment(g, layer, qsa_geom, seg.state, si, off, n, pw_r);
++                            try s.runQsaSegment(g, layer, qsa_geom, seg.state, si, segs.len, off, n, pw_r);
 +                            off += n;
 +                        }
 +                    }
@@ -4579,12 +4685,12 @@ index 00000000..624982b6
 +                    var off: usize = 0;
 +                    for (segs, 0..) |seg, si| {
 +                        const n = seg.tokens.len;
-+                        try s.runQsaSegment(g, layer, qsa_geom, seg.state, si, off, n, pw_r);
++                        try s.runQsaSegment(g, layer, qsa_geom, seg.state, si, segs.len, off, n, pw_r);
 +                        off += n;
 +                    }
 +                }
 +            } else {
-+                try s.runQsaSegment(g, layer, qsa_geom, state_or_batch, 0, 0, rows, pw_r);
++                try s.runQsaSegment(g, layer, qsa_geom, state_or_batch, 0, 1, 0, rows, pw_r);
 +            }
 +
 +            idx = s.world;
@@ -4643,7 +4749,8 @@ index 00000000..624982b6
 +            }
 +        }
 +
-+        fn runQsaSegment(s: *Self, g: anytype, layer: usize, qsa_geom: AttnGeom, st: anytype, seg_idx: usize, row_off: usize, n: usize, pw_r: usize) !void {
++        fn runQsaSegment(s: *Self, g: anytype, layer: usize, qsa_geom: AttnGeom, st: anytype, seg_idx: usize, seg_count: usize, row_off: usize, n: usize, pw_r: usize) !void {
++            const has_next_seg = (seg_idx + 1 < seg_count);
 +            const slot_st = &s.slots.items[st.tp_slot_idx.?];
 +            const kv0_rank = slot_st.kv0_rank;
 +            const kv1_rank = slot_st.kv1_rank;
@@ -4787,6 +4894,12 @@ index 00000000..624982b6
 +                    }
 +                    if (s.in_graph_capture) {
 +                        if (z.sparse) {
++                            // Ensure peers have finished any prior segment on their qsa_work before P2P overwrite.
++                            if (seg_idx > 0) {
++                                for (0..s.world) |pr| {
++                                    if (pr != idx_rank) try s.p2pWaitOne(idx_rank, pr);
++                                }
++                            }
 +                            const ids_v4 = (z.bytes[14] + 15) / 16;
 +                            var ba: C.Args = .{};
 +                            ba.add(@as(c_int, @intCast(s.world)));
@@ -4811,11 +4924,16 @@ index 00000000..624982b6
 +                        }
 +                        try rk.ev_kv.record(rk.stream);
 +                    }
-+                } else if (!slot_st.local_kv and is_kv_owner) {
-+                    if (s.in_graph_capture) {
-+                        if (s.world == 4 and r == kv1_rank) try s.p2pSignalOne(kv1_rank, kv1_peer);
-+                    } else {
-+                        try rk.ev_kv.record(rk.stream);
++                } else {
++                    if (s.in_graph_capture and z.sparse and seg_idx > 0) {
++                        try s.p2pSignalOne(r, idx_rank);
++                    }
++                    if (!slot_st.local_kv and is_kv_owner) {
++                        if (s.in_graph_capture) {
++                            if (s.world == 4 and r == kv1_rank) try s.p2pSignalOne(kv1_rank, kv1_peer);
++                        } else {
++                            try rk.ev_kv.record(rk.stream);
++                        }
 +                    }
 +                }
 +            }
@@ -4851,6 +4969,7 @@ index 00000000..624982b6
 +                            try copyDtoD(driver, rk.qsa_work + work_offs[15], idx_nkr_ptr, z.bytes[15], rk.stream);
 +                            try copyDtoD(driver, rk.qsa_work + work_offs[16], idx_spr_ptr, z.bytes[16], rk.stream);
 +                        }
++                        if (has_next_seg) try rk.ev_kv.record(rk.stream);
 +                    }
 +                } else {
 +                    if (!is_idx and (use_h0 or z.sparse)) try rk.stream.wait(s.ranks[idx_rank].ev_kv);
@@ -4913,6 +5032,17 @@ index 00000000..624982b6
 +                pa.add(@as(c_int, 256));
 +                pa.add(@as(c_int, 0));
 +                try C.launch.launch(pwk.f[0], .{ .grid = .{ .x = @intCast((n * y_w + 255) / 256) }, .block = .{ .x = 256 } }, rk.stream, &pa);
++                if (!s.in_graph_capture and has_next_seg and !slot_st.local_kv and !is_idx and z.sparse) {
++                    try rk.ev_kv.record(rk.stream);
++                }
++            }
++            // Wait on idx_rank stream for all peers to finish reading idx_rank.qsa_work before next segment reuses it.
++            if (!s.in_graph_capture and has_next_seg and z.sparse) {
++                try s.ranks[idx_rank].ctx.makeCurrent();
++                for (0..s.world) |pr| {
++                    if (pr != idx_rank) try s.ranks[idx_rank].stream.wait(s.ranks[pr].ev_kv);
++                }
++                try s.ranks[0].ctx.makeCurrent();
 +            }
 +        }
 +
@@ -5360,6 +5490,114 @@ index 00000000..624982b6
 +            s.destroyCapSubgraphs();
 +        }
 +    };
++}
++
++test "Qwen4 LtPlanCache: canonical pinning survives tail floods, dynamic LRU evicts coldest, deinit frees all" {
++    const t = std.testing;
++    const MockGemm = struct {
++        id: usize,
++        deinit_counter: *usize,
++        pub fn deinit(self: *@This()) void {
++            self.deinit_counter.* += 1;
++        }
++    };
++
++    try t.expect(!isCanonicalLtRows(0));
++    try t.expect(!isCanonicalLtRows(64));
++    try t.expect(!isCanonicalLtRows(128));
++    try t.expect(!isCanonicalLtRows(330));
++    try t.expect(!isCanonicalLtRows(669));
++    try t.expect(!isCanonicalLtRows(988));
++    try t.expect(isCanonicalLtRows(256));
++    try t.expect(isCanonicalLtRows(512));
++    try t.expect(isCanonicalLtRows(768));
++    try t.expect(isCanonicalLtRows(1024));
++
++    var freed: usize = 0;
++    var cache: LtPlanCache(MockGemm, 4, 3) = .{};
++
++    // Insert 4 canonical n=1024 plans (fills pinned table).
++    for (0..4) |i| {
++        const ptr = cache.insert(1024, 256 * (i + 1), 2048, 256 * (i + 1), .{ .id = 100 + i, .deinit_counter = &freed });
++        try t.expectEqual(@as(usize, 100 + i), ptr.id);
++    }
++    try t.expectEqual(@as(usize, 4), cache.pinned_len);
++    try t.expectEqual(@as(usize, 0), freed);
++
++    // Flood with 20 distinct tail chunk lengths: none may evict any canonical pinned plan.
++    for (0..20) |i| {
++        const rows = 300 + i * 17; // all non-multiples of 256
++        try t.expect(!isCanonicalLtRows(rows));
++        _ = cache.insert(rows, 2048, 2048, 2048, .{ .id = 1000 + i, .deinit_counter = &freed });
++    }
++    // 20 inserts into 3-slot dynamic cache -> exactly 17 evictions.
++    try t.expectEqual(@as(usize, 17), freed);
++
++    // Every single canonical n=1024 plan must still hit in pinned table.
++    for (0..4) |i| {
++        const hit = cache.lookup(1024, 256 * (i + 1), 2048, 256 * (i + 1)) orelse return error.TestExpectedEqual;
++        try t.expectEqual(@as(usize, 100 + i), hit.id);
++    }
++
++    // Verify true LRU on dynamic table: touch oldest remaining entry (i=17, rows=300+17*17=589),
++    // then insert a new tail -> i=18 (coldest) must be evicted, while i=17 and i=19 remain.
++    try t.expect(cache.lookup(300 + 17 * 17, 2048, 2048, 2048) != null);
++    _ = cache.insert(777, 2048, 2048, 2048, .{ .id = 2000, .deinit_counter = &freed });
++    try t.expectEqual(@as(usize, 18), freed);
++    try t.expect(cache.lookup(300 + 17 * 17, 2048, 2048, 2048) != null);
++    try t.expect(cache.lookup(300 + 18 * 17, 2048, 2048, 2048) == null);
++    try t.expect(cache.lookup(300 + 19 * 17, 2048, 2048, 2048) != null);
++
++    // Canonical overflow beyond pinned_cap cleanly falls back to dynamic table without panic.
++    _ = cache.insert(512, 4096, 2048, 4096, .{ .id = 3000, .deinit_counter = &freed });
++    try t.expectEqual(@as(usize, 19), freed);
++    const overflow_hit = cache.lookup(512, 4096, 2048, 4096) orelse return error.TestExpectedEqual;
++    try t.expectEqual(@as(usize, 3000), overflow_hit.id);
++
++    // deinit frees all 4 pinned + 3 dynamic = 7 live entries (total freed = 26 = total inserts).
++    cache.deinit();
++    try t.expectEqual(@as(usize, 26), freed);
++    try t.expectEqual(@as(usize, 0), cache.pinned_len);
++}
++
++test "Qwen4 selectPagedSlot: avoids eviction on cold requests and respects preferred cache-hit rank" {
++    const t = std.testing;
++
++    // Cold request (need=500): GPU0 has higher avail_reclaim (2180) but only 200 free (would evict 300),
++    // while GPU1 has 1400 free (0 eviction) despite lower avail_reclaim (1400). Must pick GPU1!
++    const cold_cands = [_]PagedSlotCandidate{
++        .{ .slot_idx = 0, .is_pref = false, .avail_now = 200, .avail_reclaim = 2180 },
++        .{ .slot_idx = 1, .is_pref = false, .avail_now = 1400, .avail_reclaim = 1400 },
++        .{ .slot_idx = 2, .is_pref = false, .avail_now = 600, .avail_reclaim = 1800 },
++    };
++    try t.expectEqual(@as(?usize, 1), selectPagedSlot(&cold_cands, 500, 500));
++
++    // When NO GPU fits without eviction, pick the fitting GPU with highest avail_now (fewest evicted pages),
++    // never picking an unfitting GPU even if it has higher avail_now? (impossible since avail_reclaim >= avail_now).
++    const evict_cands = [_]PagedSlotCandidate{
++        .{ .slot_idx = 0, .is_pref = false, .avail_now = 100, .avail_reclaim = 2180 },
++        .{ .slot_idx = 1, .is_pref = false, .avail_now = 450, .avail_reclaim = 900 },
++        .{ .slot_idx = 2, .is_pref = false, .avail_now = 300, .avail_reclaim = 400 }, // cannot fit need=500
++    };
++    try t.expectEqual(@as(?usize, 1), selectPagedSlot(&evict_cands, 500, 500));
++
++    // Cache-hit request on preferred rank (slot 2, shared_need=130): prefers slot 2 over non-pref slot 1
++    // because staying on pref_idx_rank avoids copying shared_full_pages across GPUs.
++    const hit_cands = [_]PagedSlotCandidate{
++        .{ .slot_idx = 1, .is_pref = false, .avail_now = 2000, .avail_reclaim = 2000 },
++        .{ .slot_idx = 2, .is_pref = true, .avail_now = 100, .avail_reclaim = 600 },
++    };
++    try t.expectEqual(@as(?usize, 2), selectPagedSlot(&hit_cands, 1200, 130));
++
++    // If preferred rank cannot even fit shared_need, fall back cleanly to Tier 2 (zero-eviction GPU).
++    const hit_unfit = [_]PagedSlotCandidate{
++        .{ .slot_idx = 1, .is_pref = false, .avail_now = 1500, .avail_reclaim = 1500 },
++        .{ .slot_idx = 2, .is_pref = true, .avail_now = 50, .avail_reclaim = 100 },
++    };
++    try t.expectEqual(@as(?usize, 1), selectPagedSlot(&hit_unfit, 1200, 130));
++
++    // Empty slice returns null.
++    try t.expectEqual(@as(?usize, null), selectPagedSlot(&.{}, 100, 100));
 +}
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
 index 93dee760..c019a88d 100644
