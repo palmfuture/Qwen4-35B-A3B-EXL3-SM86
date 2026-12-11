@@ -11,7 +11,7 @@ Reproducible recipe, scripts, and engine patch for serving **EXL3-quantized Qwen
 - **Zero-Copy Paged + Vision Prefix Cache (`PROMPT_CACHE_GIB=8` on 4 cards) & SRPT Scheduling:** Doubles Host-RAM prefix cache capacity (`~124` states, zero swap) and uses `TENSORFOLD_PREFILL_ORDER=srpt` to keep active decode at **`85.63 tok/s` (`5.34x`)** during concurrent `40K` uncached prefills.
 - **Native Qwen4 CUDA Vision (`VISION=1`, up to `48` images/request):** Runs `model.visual.*` natively on GPU 0 with per-image `capPatches`, single-image GPU staging + Host-RAM per-slot rows (`0.95 GiB` GPU 0 total for `48 images × 512 tok/img`, `fixed` share, `128 MiB` image / `192 MiB` HTTP body caps), CUDA 3D M-RoPE (`[11, 11, 10]`), CUDA Graph decode (`rope_delta`), and multi-turn Vision Prefix Cache.
 - **Distributed Local QSA Index Scoring & Adaptive MTP (`k=1..5`):** `TF_QWEN4_DIST_QSA=1` scores each GPU's local `idx` pages in parallel with `cp.async` (`4x` VRAM bandwidth) and uses Gather-to-R0 packed broadcast (`15–18 MiB/layer`), boosting **`490K` 3-needle prefill from `2,279.3` -> `2,603.3 tok/s` (`+14.2%`, `-26.7s`, bit-exact parity)** with all 4 GPUs balanced at `92–96%`. Adaptive MTP `k=1..5` (`TF_QWEN4_MTP_ADAPTIVE_CAPS=5,4,3,3`) + batched GPU sampling (`TF_QWEN4_BATCH_SAMPLE=1`) + `64K` graph buckets (`TF_QWEN4_GRAPH_BKT_STEP=65536`) push `code 1s` to **`181.9 tok/s` (peak `185.2`)** and `8s` decode up **`+7–8%`**.
-- **Native `ThaiGuardV2.2` (`THAI_GUARD=1`):** Optional CUDA logits-penalty kernel (MTP-exact, CUDA Graph safe, `<tool_call>`-safe) that eliminates CJK/foreign-script and Thai-glued-Latin leaks on Thai prompts while leaving Chinese/multilingual prompts untouched.
+- **Native `ThaiGuardV2.3` (`THAI_GUARD=1`):** Optional CUDA logits-penalty kernel (MTP-exact, CUDA Graph safe, `<tool_call>`/`<tool_response>`-safe) that eliminates CJK/foreign-script and Thai-glued-Latin leaks on Thai prompts and multi-step agent/tool loops (with dynamic Thai-output activation) while leaving Chinese/multilingual prompts untouched.
 
 ---
 
@@ -91,7 +91,7 @@ Measured on `4x RTX 3060 12 GB` (`4.0 bpw`, `VISION=1` 48-image host-backed `0.9
 | **Decode `th` (1 / 4 / 8 streams)** | `108.7 / 242.0 / 319.0 tok/s` | **`115.2 / 236.3 / 343.9 tok/s`** | `1s +6.0%`, `8s +7.8%` |
 | **Decode `code` (1 / 4 / 8 streams)** | `158.9 / 343.8 / 454.7 tok/s` | **`181.9 (pk 185.2) / 353.9 / 487.4 tok/s`** | `1s +14.4%`, `8s +7.2%` |
 | **Bit-Exact Greedy Parity (`10K`, `10K pcache`, `36K`)** | Reference (`UNIFIED_IDX=0`) | **`3/3` exact `token_sha` & `text_sha` match** | `0` drift |
-| **Tool Calls / JSON / `ThaiGuardV2.2`** | `20/20` / `12/12` / `cjk=0` | **`20/20` / `12/12` / `cjk=0`** | `100%` pass |
+| **Tool Calls / JSON / `ThaiGuardV2.3`** | `20/20` / `12/12` / `cjk=0` | **`20/20` / `12/12` / `cjk=0`** | `100%` pass |
 
 ---
 
@@ -130,9 +130,9 @@ Configuration: `SPLIT=22,78,78,78`, `CONTEXT=524288`, `PARALLEL=8`, `WINDOW=1024
 | **48-Image Single-Turn (`24,576 tok`, `fixed`)** | `8,494 / 0` (`23.79 MiB` PNGs, `31.72 MiB` body) | `7.24 s` total | Accurate identification of images #1, #24, #48 (`0.95 GiB` Vision GPU0, **`870,144` KV pool**, GPUs `10,903–11,111 MiB`) |
 | **Multi-Turn Fixed-Share Cache (4 -> 8 imgs)** | `1,474 / 741` cached (`100%` of T1) | `1.06 s` total | Skips re-encoding cached images; answers new images accurately |
 
-#### Native `ThaiGuardV2.2` Verification (`4x RTX 3060`, `4.0 bpw`, `THAI_GUARD=1` vs `0`)
+#### Native `ThaiGuardV2.3` Verification (`4x RTX 3060`, `4.0 bpw`, `THAI_GUARD=1` vs `0`)
 
-| Suite | `THAI_GUARD=0` | `THAI_GUARD=1` (`ThaiGuardV2.2`) | 1-Stream Decode |
+| Suite | `THAI_GUARD=0` | `THAI_GUARD=1` (`ThaiGuardV2.3`) | 1-Stream Decode |
 |---|---|---|---:|
 | `story_th` | CJK `1/3`, glued-Latin `2/3` | **`0/6` CJK, `0/6` glued, `0/6` 3rd-script** | `118.5 tok/s` |
 | `essay_th` | CJK `2/3` | **`0/6` CJK, `0/6` glued, `0/6` 3rd-script** | `123.4 tok/s` |

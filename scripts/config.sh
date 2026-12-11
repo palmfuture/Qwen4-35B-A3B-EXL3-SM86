@@ -71,7 +71,7 @@ VISION_IMAGE_TOKENS="${VISION_IMAGE_TOKENS:-24576}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-48}"
 VISION_IMAGE_SHARE="${VISION_IMAGE_SHARE:-fixed}"
 
-# Native ThaiGuardV2.2 logits guard (1=on, 0=off)
+# Native ThaiGuardV2.3 logits guard (1=on, 0=off)
 THAI_GUARD="${THAI_GUARD:-${TF_THAI_GUARD:-1}}"
 
 # Routed expert split (256 experts total) balanced per RANKS, BPW, and VISION
