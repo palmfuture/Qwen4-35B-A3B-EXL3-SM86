@@ -1,11 +1,11 @@
-# Qwen4 batch state, paged slot layout, and Host-RAM prefix snapshots
+# Qwen4 batch state, paged slot layout (MTP k<=5), and Host-RAM prefix snapshots
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Unlocks WINDOW=1024 batch state, updates paged state/slot layouts, and adds Host-RAM GDN + partial-tail snapshot structures (including vision rope_delta).
-# Files (5): zig/src/families/qwen4/batch_state.zig, zig/src/families/qwen4/state.zig, zig/src/families/qwen4/state_layout.zig, zig/src/families/qwen4/snapshot.zig, zig/src/families/qwen4/lane_snapshots.zig
+# Scope: Unlocks WINDOW=1024 batch state, raises MTP draft state capacity to k=5, updates paged state/slot layouts, and adds Host-RAM GDN + partial-tail snapshot structures (including vision rope_delta).
+# Files (5): zig/src/families/qwen4/batch_state.zig, zig/src/families/qwen4/lane_snapshots.zig, zig/src/families/qwen4/snapshot.zig, zig/src/families/qwen4/state.zig, zig/src/families/qwen4/state_layout.zig
 
 diff --git a/zig/src/families/qwen4/batch_state.zig b/zig/src/families/qwen4/batch_state.zig
 index f8afe5e4..35d23080 100644
@@ -335,7 +335,7 @@ index 5c88e46a..db65f56b 100644
              s.phase = .ready;
          }
 diff --git a/zig/src/families/qwen4/state_layout.zig b/zig/src/families/qwen4/state_layout.zig
-index cd729238..e94698d2 100644
+index cd729238..93aa46f8 100644
 --- a/zig/src/families/qwen4/state_layout.zig
 +++ b/zig/src/families/qwen4/state_layout.zig
 @@ -2,6 +2,40 @@
@@ -438,7 +438,7 @@ index cd729238..e94698d2 100644
      pub fn of(c: *const cfg.Config, capacity: usize) !Layout {
          if (capacity == 0 or capacity > c.context) return error.Qwen4StateCapacity;
          var out: Layout = .{ .count = c.layers, .capacity = capacity, .ratio = c.index_ratio };
-@@ -75,16 +150,31 @@ pub const Layout = struct {
+@@ -75,16 +150,42 @@ pub const Layout = struct {
          for (l.layers[0..l.count], 0..) |layer, i| {
              _ = i;
              if (layer.key.bytes == 0) continue;
@@ -450,17 +450,28 @@ index cd729238..e94698d2 100644
          }
          return bytes;
      }
++    fn mtpDraftFloor(window: usize) usize {
++        const proc = @import("sys").environment.Process{};
++        if (proc.get("TF_QWEN4_MTP_DRAFTS")) |raw| {
++            const t = std.mem.trim(u8, raw, " \t\r\n");
++            if (std.fmt.parseInt(usize, t, 10)) |d| {
++                return @min(window, @min(d + 1, @as(usize, 8)));
++            } else |_| {}
++        }
++        return 1;
++    }
 +    pub fn rollbackCap(window: usize) usize {
 +        const proc = @import("sys").environment.Process{};
++        const floor = mtpDraftFloor(window);
 +        if (proc.get("TF_QWEN4_ROLLBACK")) |raw| {
 +            const t = std.mem.trim(u8, raw, " \t\r\n");
 +            if (std.fmt.parseInt(usize, t, 10)) |v| {
-+                if (v >= 1 and v <= window) return v;
++                if (v >= 1 and v <= window) return @max(v, floor);
 +            } else |_| {}
 +        }
 +        if (proc.get("TF_QWEN4_CUDA_EXL3")) |raw| {
 +            const t = std.mem.trim(u8, raw, " \t\r\n");
-+            if (std.mem.eql(u8, t, "1") and window > 5) return 5;
++            if (std.mem.eql(u8, t, "1") and window > 5) return @max(@as(usize, 5), floor);
 +        }
 +        return window;
 +    }

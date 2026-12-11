@@ -1,11 +1,11 @@
-# Native ThaiGuardV2.2 CUDA logits penalty kernel and state machine
+# Native ThaiGuardV2.2 CUDA logits penalty kernel, state machine, and batched sampling
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Adds tf_thai_guard_rows CUDA penalty kernel, MTP-exact ThaiGuardV2.2 state machine (strict/tech/code Thai + foreign-script guard), and cuda_draw hook.
-# Files (3): zig/kernels/cuda/sample_penalties.cuh, zig/src/families/qwen4/thai_guard.zig, zig/src/families/qwen4/cuda_draw.zig
+# Scope: Adds tf_thai_guard_rows CUDA penalty kernel, MTP-exact ThaiGuardV2.2 state machine (strict/tech/code Thai + foreign-script guard), and batched multi-row GPU sampling (drawBatchSampled).
+# Files (3): zig/kernels/cuda/sample_penalties.cuh, zig/src/families/qwen4/cuda_draw.zig, zig/src/families/qwen4/thai_guard.zig
 
 diff --git a/zig/kernels/cuda/sample_penalties.cuh b/zig/kernels/cuda/sample_penalties.cuh
 index 102a29c1..73beeaf0 100644
@@ -44,10 +44,10 @@ index 102a29c1..73beeaf0 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
-index 8c98d7bb..b6752d86 100644
+index 8c98d7bb..3103ed7a 100644
 --- a/zig/src/families/qwen4/cuda_draw.zig
 +++ b/zig/src/families/qwen4/cuda_draw.zig
-@@ -4,12 +4,14 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -4,12 +4,17 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
      const Tensor = @import("arena.zig").Arena(B).Tensor;
      return struct {
          const Self = @This();
@@ -59,10 +59,13 @@ index 8c98d7bb..b6752d86 100644
          output: B.Buffer = undefined,
          meta: B.Buffer = undefined,
 +        slice_scratch: ?B.Buffer = null,
++        h_tg_masks: ?[*]u8 = null,
++        h_rules: ?[*]C.sample.Rule = null,
++        h_pos: ?[*]i32 = null,
          sample: C.Module = undefined,
          argmax: C.Module = undefined,
          modules: usize = 0,
-@@ -17,10 +19,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -17,10 +22,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
          draws: C.sample.Draws = undefined,
          greedy: C.Function = undefined,
          mask: C.Function = undefined,
@@ -83,7 +86,7 @@ index 8c98d7bb..b6752d86 100644
          }
          pub fn load(b: *B, vocab: usize, rows: usize, streams: usize, sample: []const u8, argmax: []const u8) !Self {
              _ = try bytes(vocab, rows, streams);
-@@ -34,15 +44,68 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -34,15 +47,88 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              out.draws = try C.sample.Draws.resolve(out.sample);
              if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
              out.mask = try out.sample.function("tf_grammar_mask");
@@ -96,6 +99,14 @@ index 8c98d7bb..b6752d86 100644
              out.buffers = 2;
 +            if (out.draws.slices != null) {
 +                out.slice_scratch = try b.allocate(rows * C.sample.Draws.row_scratch);
++            }
++            var h_rules_raw: ?*anyopaque = null;
++            if (b.driver.api.cuMemHostAlloc(&h_rules_raw, rows * @sizeOf(C.sample.Rule), C.abi.host_alloc_portable) == C.abi.success) {
++                out.h_rules = @ptrCast(@alignCast(h_rules_raw.?));
++            }
++            var h_pos_raw: ?*anyopaque = null;
++            if (b.driver.api.cuMemHostAlloc(&h_pos_raw, rows * 4, C.abi.host_alloc_portable) == C.abi.success) {
++                out.h_pos = @ptrCast(@alignCast(h_pos_raw.?));
 +            }
              return out;
          }
@@ -113,6 +124,10 @@ index 8c98d7bb..b6752d86 100644
 +            errdefer d.backend.release(tables_buf);
 +            const masks_buf = try d.backend.allocate(d.rows);
 +            errdefer d.backend.release(masks_buf);
++            var h_tg_raw: ?*anyopaque = null;
++            if (d.backend.driver.api.cuMemHostAlloc(&h_tg_raw, d.rows, C.abi.host_alloc_portable) == C.abi.success) {
++                d.h_tg_masks = @ptrCast(h_tg_raw.?);
++            }
 +            d.thai_guard = loaded.guard;
 +            d.tg_tables = tables_buf;
 +            d.tg_masks = masks_buf;
@@ -133,7 +148,12 @@ index 8c98d7bb..b6752d86 100644
 +            };
 +            if (!any) return;
 +            try d.backend.enter();
-+            try d.backend.write(d.tg_masks.?, 0, masks);
++            if (d.h_tg_masks) |hm| {
++                @memcpy(hm[0..masks.len], masks);
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.tg_masks.?.ptr, @ptrCast(hm), masks.len, d.backend.stream.handle), "cuMemcpyHtoDAsync_tg_masks");
++            } else {
++                try d.backend.write(d.tg_masks.?, 0, masks);
++            }
 +            const ptr = try logits.buffer.at(logits.offset);
 +            var args: C.Args = .{};
 +            args.add(ptr);
@@ -145,6 +165,9 @@ index 8c98d7bb..b6752d86 100644
 +            try C.launch.launch(d.tg_fn.?, .{ .grid = .{ .x = gx, .y = @intCast(masks.len) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
 +        }
          pub fn deinitDrained(d: *Self) void {
++            if (d.h_pos) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
++            if (d.h_rules) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
++            if (d.h_tg_masks) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
 +            if (d.tg_masks) |m| d.backend.release(m);
 +            if (d.tg_tables) |t| d.backend.release(t);
 +            if (d.thai_guard) |*tg| tg.deinit();
@@ -152,7 +175,7 @@ index 8c98d7bb..b6752d86 100644
              if (d.buffers == 2) d.backend.release(d.output);
              if (d.buffers > 0) d.backend.release(d.meta);
              if (d.modules == 2) d.argmax.unload();
-@@ -59,7 +122,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -59,7 +145,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
              if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
              try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
@@ -161,20 +184,67 @@ index 8c98d7bb..b6752d86 100644
              for (positions, 0..) |p, i| {
                  if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                  pos[i] = @intCast(p - 1);
-@@ -78,11 +141,11 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -78,11 +164,22 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
              if (C.sample.ruleFor(sampling)) |rule| {
 -                const rules: [128]C.sample.Rule = @splat(rule);
-+                const rules: [1024]C.sample.Rule = @splat(rule);
-                 try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
+-                try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
                  const off = d.rows * @sizeOf(C.sample.Rule);
-                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
+-                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
 -                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
++                if (d.h_rules != null and d.h_pos != null) {
++                    const hr = d.h_rules.?;
++                    const hp = d.h_pos.?;
++                    for (0..n) |i| {
++                        hr[i] = rule;
++                        hp[i] = pos[i];
++                    }
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.meta.ptr, @ptrCast(hr), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_rules");
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(off), @ptrCast(hp), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_pos");
++                } else {
++                    const rules: [1024]C.sample.Rule = @splat(rule);
++                    try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
++                    try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
++                }
 +                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
              } else {
                  var args: C.Args = .{};
                  args.add(ptr);
+@@ -94,6 +191,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+                 try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+             }
+         }
++        /// Batched non-greedy draw across multiple unmasked windows in a single drawRows kernel launch.
++        pub fn drawBatchSampled(d: *Self, logits: Tensor, offset: usize, positions: []const u64, row_samplings: []const L.Sampling) !void {
++            const n = positions.len;
++            if (n == 0 or n != row_samplings.len or n > d.rows or logits.rows != n or logits.width != d.vocab or logits.kind != .bf16 or offset % 4 != 0 or offset > d.output.len or n * 4 > d.output.len - offset) return error.Qwen4DrawShape;
++            if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
++            var pos_stack: [1024]i32 = undefined;
++            var rules_stack: [1024]C.sample.Rule = undefined;
++            const pos_dst: []i32 = if (d.h_pos) |hp| hp[0..n] else pos_stack[0..n];
++            const rules_dst: []C.sample.Rule = if (d.h_rules) |hr| hr[0..n] else rules_stack[0..n];
++            for (positions, row_samplings, 0..) |p, samp, i| {
++                if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
++                pos_dst[i] = @intCast(p - 1);
++                rules_dst[i] = if (samp.temperature > 0) C.sample.rule(samp) else return error.Qwen4DrawShape;
++            }
++            try d.backend.enter();
++            const ptr = try logits.buffer.at(logits.offset);
++            const output = try d.output.at(offset);
++            const off = d.rows * @sizeOf(C.sample.Rule);
++            if (d.h_rules != null and d.h_pos != null) {
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.meta.ptr, @ptrCast(d.h_rules.?), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_rules");
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(off), @ptrCast(d.h_pos.?), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_pos");
++            } else {
++                try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules_dst));
++                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos_dst));
++            }
++            try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
++        }
+         pub fn read(d: *Self, offset: usize, out: []u32) !void {
+             if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;
+             try d.backend.drain();
 diff --git a/zig/src/families/qwen4/thai_guard.zig b/zig/src/families/qwen4/thai_guard.zig
 new file mode 100644
 index 00000000..406eaeda

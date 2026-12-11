@@ -1,16 +1,16 @@
-# Qwen4-35B-A3B-EXL3-SM86 (`v1.0`)
+# Qwen4-35B-A3B-EXL3-SM86 (`v1.1`)
 
 Reproducible recipe, scripts, and engine patch for serving **EXL3-quantized Qwen4-35B-A3B** (`3.5 bpw` and `4.0 bpw`, with BF16 PLE and 2026-12-07 MTP weights) on **2x or 4x NVIDIA GeForce RTX 3060 12 GB (`sm_86`)** using a patched native [TensorFold](https://github.com/ashhart/TensorFold) (`d0a52a25`) engine.
 
 > **Unofficial community build** — not affiliated with Qwen / Alibaba, TensorFold, turboderp / ExLlamaV3, MiaAI-Lab, or NVIDIA. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CREDITS.md`](CREDITS.md) for full upstream attributions and license terms.
 
-## Highlights (`v1.0`)
+## Highlights (`v1.1`)
 
 - **Real Multi-GPU TP4 / TP2 + EP on Ampere (`sm_86`):** Shards Gated DeltaNet (GDN), Qwen Sparse Attention (QSA), shared experts, routed experts (tunable per-GPU `SPLIT`), and `lm_head` across 2 or 4 cards in a single native process with Multi-GPU CUDA Graphs.
-- **Shared Paged NVFP4 KV Pool (`core.kv_pool`, `ptok=256`):** Serves up to **`512K` context x `8` concurrent slots** on 4x RTX 3060 (`870K`–`1.13M` pooled NVFP4 KV tokens depending on `BPW` and `VISION`) and **`64K` x `4`** / **`32K` x `2`** on 2x RTX 3060 (`24 GiB` VRAM total) — passing **`490K` 3-needle (`3/3`)** with `OOM=0`.
-- **Zero-Copy Paged + Vision Prefix Cache (`PROMPT_CACHE_GIB=4`):** Shares full 256-token KV/index pages zero-copy across turns and concurrent requests while snapshotting GDN recurrent state and partial tails into Host RAM, with automatic `kv_pool` reclaim under long-context load.
+- **Shared Paged NVFP4 KV Pool + Unified P2P Index Pool (`core.kv_pool`, `ptok=256`):** Compact rank-0 `lm_head`/HC slabs (`TF_QWEN4_COMPACT_R0_VRAM=1`, `SPLIT=28,76,76,76`) + 4-GPU Unified P2P `idx` pool (`TF_QWEN4_UNIFIED_IDX=1`) expand `4.0 bpw` + Vision KV capacity from **`870.1K` -> `1,202,944` tokens (`+38.2%`, `4,699` pages)** with 4-GPU VRAM symmetry within `28 MiB` (`828/800/800/820 MiB` free), while supporting `64K x 4` / `32K x 2` on 2x RTX 3060.
+- **Zero-Copy Paged + Vision Prefix Cache (`PROMPT_CACHE_GIB=8` on 4 cards) & SRPT Scheduling:** Doubles Host-RAM prefix cache capacity (`~124` states, zero swap) and uses `TENSORFOLD_PREFILL_ORDER=srpt` to keep active decode at **`85.63 tok/s` (`5.34x`)** during concurrent `40K` uncached prefills.
 - **Native Qwen4 CUDA Vision (`VISION=1`, up to `48` images/request):** Runs `model.visual.*` natively on GPU 0 with per-image `capPatches`, single-image GPU staging + Host-RAM per-slot rows (`0.95 GiB` GPU 0 total for `48 images × 512 tok/img`, `fixed` share, `128 MiB` image / `192 MiB` HTTP body caps), CUDA 3D M-RoPE (`[11, 11, 10]`), CUDA Graph decode (`rope_delta`), and multi-turn Vision Prefix Cache.
-- **Fast Chunked Prefill & Adaptive Speculative Decoding:** `WINDOW=1024` W8A16 dequant + cuBLASLt BF16 GEMM prefill, GDN Chunked WY + multi-token verify, and **Adaptive MTP (`k=1..3`)** that stays active on cached/resumed turns.
+- **Distributed Local QSA Index Scoring & Adaptive MTP (`k=1..5`):** `TF_QWEN4_DIST_QSA=1` scores each GPU's local `idx` pages in parallel with `cp.async` (`4x` VRAM bandwidth) and uses Gather-to-R0 packed broadcast (`15–18 MiB/layer`), boosting **`490K` 3-needle prefill from `2,279.3` -> `2,603.3 tok/s` (`+14.2%`, `-26.7s`, bit-exact parity)** with all 4 GPUs balanced at `92–96%`. Adaptive MTP `k=1..5` (`TF_QWEN4_MTP_ADAPTIVE_CAPS=5,4,3,3`) + batched GPU sampling (`TF_QWEN4_BATCH_SAMPLE=1`) + `64K` graph buckets (`TF_QWEN4_GRAPH_BKT_STEP=65536`) push `code 1s` to **`181.9 tok/s` (peak `185.2`)** and `8s` decode up **`+7–8%`**.
 - **Native `ThaiGuardV2.2` (`THAI_GUARD=1`):** Optional CUDA logits-penalty kernel (MTP-exact, CUDA Graph safe, `<tool_call>`-safe) that eliminates CJK/foreign-script and Thai-glued-Latin leaks on Thai prompts while leaving Chinese/multilingual prompts untouched.
 
 ---
@@ -73,6 +73,25 @@ DRY_RUN=1 ./start.sh
 Copy `.env.example` to `.env` to persist custom settings (such as `PORT`, `SERVED_NAME`, `MODEL_DIR`, `VISION`, `THAI_GUARD`, or `PROMPT_CACHE_GIB`). CLI environment overrides (e.g. `RANKS=2 BPW=4.0 ./start.sh`) always take precedence over `.env`.
 
 > **Security note (LAN / remote access):** The server binds to `127.0.0.1` by default (`HOST=127.0.0.1`) with `--metrics-open` disabled. Before exposing the API on a LAN with `HOST=0.0.0.0`, set `TENSORFOLD_API_KEY=<secret>` (or `TENSORFOLD_API_KEY_FILE=/path/to/keys.txt`) so requests require `Authorization: Bearer ...` authentication. The raised `192 MiB` HTTP body cap applies only to chat/multimodal routes when `--vision` is active; all other routes remain capped at `32 MiB` (or `64 KiB` for bodyless routes).
+
+---
+
+## Measured Benchmarks (`v1.1` vs `v1.0`, TensorFold on 4x RTX 3060 `sm_86`)
+
+Measured on `4x RTX 3060 12 GB` (`4.0 bpw`, `VISION=1` 48-image host-backed `0.95 GiB`, `THAI_GUARD=1`, `CONTEXT=524288`, `PARALLEL=8`, `WINDOW=1024`, user-supplied `P2P_LIB` not bundled):
+
+| Metric | `v1.0` (`SPLIT=22,78,78,78`, `MTP<=3`, `PCACHE=4G`) | **`v1.1` (`SPLIT=28,76,76,76`, `UNIFIED_IDX+DIST_QSA`, `MTP<=5`, `srpt`, `PCACHE=8G`)** | Delta |
+|---|---:|---:|---|
+| **Shared Paged NVFP4 KV Pool** | `870,144` tok (`3,399` pages) | **`1,202,944` tok (`4,699` pages)** | **`+38.2%`** |
+| **Free VRAM Symmetry (GPUs 0–3)** | `1010 / 800 / 834 / 820 MiB` | **`828 / 800 / 800 / 820 MiB`** | Within `28 MiB` |
+| **490K 3-Needle (`489,703` tok)** | `2,279.3 tok/s` (`214.85 s`, `3/3`) | **`2,603.3 tok/s` (`188.11 s`, `3/3`)** | **`+14.2%`** (`-26.7 s`), 4 GPUs `92–96%` |
+| **100K 3-Needle (`112,300` tok)** | — | **`2,766.6 tok/s` (`40.59 s`, `3/3`)** | `3/3` hits |
+| **Decode under 40K Prefill (`interfere`)** | `16.05 tok/s` | **`85.63 tok/s`** (`min 80.81`) | **`5.34x`** |
+| **Decode `en` (1 / 4 / 8 streams)** | `124.8 / 261.4 / 362.8 tok/s` | **`132.2 / 259.6 / 388.7 tok/s`** | `1s +5.9%`, `8s +7.1%` |
+| **Decode `th` (1 / 4 / 8 streams)** | `108.7 / 242.0 / 319.0 tok/s` | **`115.2 / 236.3 / 343.9 tok/s`** | `1s +6.0%`, `8s +7.8%` |
+| **Decode `code` (1 / 4 / 8 streams)** | `158.9 / 343.8 / 454.7 tok/s` | **`181.9 (pk 185.2) / 353.9 / 487.4 tok/s`** | `1s +14.4%`, `8s +7.2%` |
+| **Bit-Exact Greedy Parity (`10K`, `10K pcache`, `36K`)** | Reference (`UNIFIED_IDX=0`) | **`3/3` exact `token_sha` & `text_sha` match** | `0` drift |
+| **Tool Calls / JSON / `ThaiGuardV2.2`** | `20/20` / `12/12` / `cjk=0` | **`20/20` / `12/12` / `cjk=0`** | `100%` pass |
 
 ---
 
@@ -208,7 +227,7 @@ python3 bench/tooltest.py http://127.0.0.1:8899 Qwen4-35B-A3B-EXL3-4.0bpw /tmp/t
 │   ├── build.sh                                 # Clone TensorFold d0a52a25, apply patch, build sm_86 binary
 │   └── config.sh                                # Shared defaults & per-preset SPLIT/KV/Vision settings
 ├── patches/
-│   ├── README.md                                # Index of the 16 topic patches (54 files)
+│   ├── README.md                                # Index of the 16 topic patches (62 files)
 │   └── 0001..0016-*.patch                       # Modular patch series against TensorFold d0a52a25
 └── bench/
     ├── fbench_tf.py                             # Multi-stream decode benchmark (en / th / code)

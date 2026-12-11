@@ -1,14 +1,14 @@
-# Qwen4 CUDA GPU ops, GDN, QSA paged attention, and expert Zig wrappers
+# Qwen4 CUDA GPU ops, GDN, distributed QSA paged attention, and expert Zig wrappers
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Wires sm_86 GPU ops, GDN Chunked WY, paged NVFP4 QSA attention + 3D M-RoPE, and expert invocation in Zig.
-# Files (5): zig/src/families/qwen4/cuda_gpu.zig, zig/src/families/qwen4/gpu_ops.zig, zig/src/families/qwen4/cuda_gdn.zig, zig/src/families/qwen4/cuda_attention.zig, zig/src/families/qwen4/cuda_experts.zig
+# Scope: Wires sm_86 GPU ops (incl. compact rank-0 weight reclaim hook), GDN Chunked WY, paged NVFP4 QSA attention + distributed local score/top-K/merge launchers + 3D M-RoPE, and expert invocation in Zig.
+# Files (5): zig/src/families/qwen4/cuda_attention.zig, zig/src/families/qwen4/cuda_experts.zig, zig/src/families/qwen4/cuda_gdn.zig, zig/src/families/qwen4/cuda_gpu.zig, zig/src/families/qwen4/gpu_ops.zig
 
 diff --git a/zig/src/families/qwen4/cuda_attention.zig b/zig/src/families/qwen4/cuda_attention.zig
-index a501ecb0..c6bce377 100644
+index a501ecb0..602f1fd5 100644
 --- a/zig/src/families/qwen4/cuda_attention.zig
 +++ b/zig/src/families/qwen4/cuda_attention.zig
 @@ -34,6 +34,7 @@ pub const Geometry = struct {
@@ -54,7 +54,7 @@ index a501ecb0..c6bce377 100644
      return .{ .score_stride = stride, .chunks = chunks, .sparse = sparse, .bytes = .{
          try mul(&.{ p.rows, g.projectionWidth(), 2 }),    4,                                    1024,                          1024,                                                 g.index_dim * 4,                           g.index_dim * 4,                                                          @max(@as(usize, 4), g.rotary * 2),
          query,                                            key,                                  key,                           try mul(&.{ p.rows, g.index_heads, g.index_dim, 2 }), try mul(&.{ p.capacity, g.index_dim, 2 }), @max(@as(usize, 2), try mul(&.{ p.capacity / g.ratio, g.index_dim, 2 })), if (sparse) try mul(&.{ p.rows, stride, 4 }) else 4,
-@@ -73,10 +83,104 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -73,10 +83,120 @@ pub fn Kernels(comptime cuda: type) type {
      return struct {
          const Self = @This();
          pub const View = struct { buffer: *const cuda.DeviceBuffer, offset: usize = 0, len: usize };
@@ -62,6 +62,14 @@ index a501ecb0..c6bce377 100644
 +            pt: u64 = 0,
 +            ps: i64 = 0,
 +            ptok: c_int = 0,
++        };
++        pub const IdxPg = extern struct {
++            pt: u64 = 0,
++            ps: i64 = 0,
++            ptok: c_int = 0,
++            rank_shift: c_int = 0,
++            pooled_off: i64 = 0,
++            bases: [4]u64 = @splat(0),
 +        };
 +        pub const Media = struct {
 +            rope3: u64 = 0,
@@ -97,11 +105,13 @@ index a501ecb0..c6bce377 100644
 +            write_ikc: [16]i32 = @splat(0),
 +            rope_delta: [16]i32 = @splat(0),
 +            count: c_int = 0,
-+            _pad: c_int = 0,
++            idx_rank_shift: c_int = 0,
++            idx_bases: [4]u64 = @splat(0),
 +        };
 +        comptime {
 +            std.debug.assert(@sizeOf(Pg) == 24);
-+            std.debug.assert(@sizeOf(BatchPagedMeta) == 568);
++            std.debug.assert(@sizeOf(IdxPg) == 64);
++            std.debug.assert(@sizeOf(BatchPagedMeta) == 600);
 +        }
          pub const names = [_][:0]const u8{ "fn_attn_prep", "fn_qsa_pool", "fn_qsa_scores", "fn_qsa_select", "fn_attn_chunks_one", "fn_attn_merge", "fn_attn_gate" };
          attention: cuda.Module,
@@ -133,6 +143,12 @@ index a501ecb0..c6bce377 100644
 +        qsa_pool_paged: ?cuda.Function = null,
 +        qsa_scores_gen_paged: ?cuda.Function = null,
 +        qsa_scores_tc_paged: ?cuda.Function = null,
++        qsa_scores_local: ?cuda.Function = null,
++        qsa_scores_tc_local: ?cuda.Function = null,
++        qsa_local_topk: ?cuda.Function = null,
++        qsa_merge_topk: ?cuda.Function = null,
++        qsa_merge_topk_pack: ?cuda.Function = null,
++        qsa_unpack_blocks: ?cuda.Function = null,
 +        prep_fp8_paged: ?cuda.Function = null,
 +        prep_nvfp4_paged: ?cuda.Function = null,
 +        prep_bf16_media: ?cuda.Function = null,
@@ -159,7 +175,7 @@ index a501ecb0..c6bce377 100644
          pub fn load(d: *const cuda.Driver, attention: []const u8, batch: []const u8) !Self {
              var a = try cuda.Module.load(d, attention);
              errdefer a.unload();
-@@ -89,6 +193,89 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -89,6 +209,95 @@ pub fn Kernels(comptime cuda: type) type {
                  if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
              }
              try out.f[4].allowDynamicShared(shared);
@@ -193,6 +209,12 @@ index a501ecb0..c6bce377 100644
 +            out.qsa_pool_paged = a.function("fn_qsa_pool_paged") catch null;
 +            out.qsa_scores_gen_paged = a.function("fn_qsa_scores_gen_paged") catch null;
 +            out.qsa_scores_tc_paged = a.function("fn_qsa_scores_tc_paged") catch null;
++            out.qsa_scores_local = a.function("fn_qsa_scores_local") catch null;
++            out.qsa_scores_tc_local = a.function("fn_qsa_scores_tc_local") catch null;
++            out.qsa_local_topk = b.function("fn_qsa_local_topk") catch null;
++            out.qsa_merge_topk = b.function("fn_qsa_merge_topk") catch null;
++            out.qsa_merge_topk_pack = b.function("fn_qsa_merge_topk_pack") catch null;
++            out.qsa_unpack_blocks = b.function("fn_qsa_unpack_blocks") catch null;
 +            out.prep_fp8_paged = a.function("fn_attn_prep_fp8_paged") catch null;
 +            out.prep_nvfp4_paged = a.function("fn_attn_prep_nvfp4_paged") catch null;
 +            out.prep_bf16_media = a.function("fn_attn_prep_media") catch null;
@@ -249,7 +271,7 @@ index a501ecb0..c6bce377 100644
              return out;
          }
          pub fn close(k: *Self, s: cuda.Stream) !void {
-@@ -99,7 +286,20 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -99,7 +308,20 @@ pub fn Kernels(comptime cuda: type) type {
              k.* = undefined;
          }
          fn go(k: *const Self, s: cuda.Stream, index: usize, grid: [3]usize, threads: u32, args: *cuda.Args) !void {
@@ -271,7 +293,7 @@ index a501ecb0..c6bce377 100644
          }
          fn ints(a: *cuda.Args, values: []const usize) void {
              for (values) |v| a.add(@as(c_int, @intCast(v)));
-@@ -108,8 +308,11 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -108,8 +330,11 @@ pub fn Kernels(comptime cuda: type) type {
              for (pointers) |v| a.add(v);
          }
          pub fn encode(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, views: [23]View) !void {
@@ -284,7 +306,7 @@ index a501ecb0..c6bce377 100644
              var pointers: [23]u64 = undefined;
              var ranges: [23]wo.Range = undefined;
              for (views, z.bytes, 0..) |v, need, i| {
-@@ -138,30 +341,426 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -138,30 +363,531 @@ pub fn Kernels(comptime cuda: type) type {
              ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
              try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
              if (z.sparse) {
@@ -356,10 +378,10 @@ index a501ecb0..c6bce377 100644
 +        pub fn encodeTpPrep(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, pointers: [23]u64, write_kv: bool, write_idx: bool, media: Media) !void {
 +            return k.encodeTpPrepImpl(s, g, p, pointers, write_kv, write_idx, null, media);
 +        }
-+        pub fn encodeTpPrepPaged(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, pointers: [23]u64, write_kv: bool, write_idx: bool, kv_pg: Pg, idx_pg: Pg, media: Media) !void {
++        pub fn encodeTpPrepPaged(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, pointers: [23]u64, write_kv: bool, write_idx: bool, kv_pg: Pg, idx_pg: IdxPg, media: Media) !void {
 +            return k.encodeTpPrepImpl(s, g, p, pointers, write_kv, write_idx, .{ .kv_pg = kv_pg, .idx_pg = idx_pg }, media);
 +        }
-+        fn encodeTpPrepImpl(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, pointers: [23]u64, write_kv: bool, write_idx: bool, paged_opt: ?struct { kv_pg: Pg, idx_pg: Pg }, media: Media) !void {
++        fn encodeTpPrepImpl(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, pointers: [23]u64, write_kv: bool, write_idx: bool, paged_opt: ?struct { kv_pg: Pg, idx_pg: IdxPg }, media: Media) !void {
 +            var a: cuda.Args = .{};
 +            ptrs(&a, &.{ pointers[0], pointers[1], pointers[2], pointers[3], pointers[4], pointers[6], pointers[7], pointers[8], pointers[9], pointers[10], pointers[11] });
 +            a.add(p.eps);
@@ -407,10 +429,10 @@ index a501ecb0..c6bce377 100644
 +        pub fn encodeTpIndex(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, z: Sizes, pointers: [23]u64, media: Media) !void {
 +            return k.encodeTpIndexImpl(s, g, p, z, pointers, 128 * 1024 * 1024, null, media);
 +        }
-+        pub fn encodeTpIndexPaged(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, z: Sizes, pointers: [23]u64, idx_pg: Pg, media: Media) !void {
++        pub fn encodeTpIndexPaged(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, z: Sizes, pointers: [23]u64, idx_pg: IdxPg, media: Media) !void {
 +            return k.encodeTpIndexImpl(s, g, p, z, pointers, 128 * 1024 * 1024, idx_pg, media);
 +        }
-+        fn encodeTpIndexImpl(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, z: Sizes, pointers: [23]u64, sc_cap_bytes: usize, idx_pg_opt: ?Pg, media: Media) !void {
++        fn encodeTpIndexImpl(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, z: Sizes, pointers: [23]u64, sc_cap_bytes: usize, idx_pg_opt: ?IdxPg, media: Media) !void {
 +            var a: cuda.Args = .{};
 +            ptrs(&a, &.{ pointers[11], pointers[12], pointers[1], pointers[5], pointers[6] });
 +            a.add(p.eps);
@@ -648,7 +670,7 @@ index a501ecb0..c6bce377 100644
 +            }
 +            try k.go(s, 1, .{ rows / g.ratio + 2, 1, 1 }, 128, &a);
 +        }
-+        pub fn encodeTpPoolSegPaged(k: *const Self, s: cuda.Stream, g: Geometry, rows: usize, eps: f32, pos0_ptr: u64, ikc: u64, pooled: u64, ikn: u64, inv: u64, idx_pg: Pg, media: Media) !void {
++        pub fn encodeTpPoolSegPaged(k: *const Self, s: cuda.Stream, g: Geometry, rows: usize, eps: f32, pos0_ptr: u64, ikc: u64, pooled: u64, ikn: u64, inv: u64, idx_pg: IdxPg, media: Media) !void {
 +            var a: cuda.Args = .{};
 +            ptrs(&a, &.{ ikc, pooled, pos0_ptr, ikn, inv });
 +            a.add(eps);
@@ -722,6 +744,111 @@ index a501ecb0..c6bce377 100644
 +            ptrs(&a, &.{ pack_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr });
 +            ints(&a, &.{ rows, idw, top, ratio });
 +            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, s, &a);
++        }
++        pub fn supportsDistQsa(k: *const Self) bool {
++            return k.qsa_scores_local != null and k.qsa_scores_tc_local != null and
++                k.qsa_local_topk != null and k.qsa_merge_topk != null and k.qsa_pool_paged != null;
++        }
++        pub fn encodeTpLocalScoreTopk(
++            k: *const Self,
++            s: cuda.Stream,
++            g: Geometry,
++            sub_rows: usize,
++            row_off: usize,
++            sc_stride: usize,
++            grid_pages: usize,
++            iq_ptr: u64,
++            local_pooled_ptr: u64,
++            pos0_ptr: u64,
++            sc_ptr: u64,
++            lp_ptr: u64,
++            nlocal_ptr: u64,
++            out_pairs_ptr: u64,
++            page_stride: i64,
++        ) !void {
++            if (grid_pages > 0) {
++                if (k.use_scores_tc and k.qsa_scores_tc_local != null and sub_rows >= 16 and g.index_heads <= 8) {
++                    var a: cuda.Args = .{};
++                    ptrs(&a, &.{ iq_ptr, local_pooled_ptr, pos0_ptr, sc_ptr, lp_ptr, nlocal_ptr });
++                    a.add(page_stride);
++                    ints(&a, &.{ sub_rows, row_off, sc_stride, g.index_heads, g.ratio, g.top });
++                    try cuda.launch.launch(k.qsa_scores_tc_local.?, .{ .grid = .{ .x = @intCast((sub_rows + 15) / 16), .y = @intCast(grid_pages), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++                } else {
++                    const sc_fn = k.qsa_scores_local orelse return error.Qwen4AttentionShape;
++                    var a: cuda.Args = .{};
++                    ptrs(&a, &.{ iq_ptr, local_pooled_ptr, pos0_ptr, sc_ptr, lp_ptr, nlocal_ptr });
++                    a.add(page_stride);
++                    ints(&a, &.{ row_off, sc_stride, g.index_heads, g.ratio, g.top });
++                    try cuda.launch.launch(sc_fn, .{ .grid = .{ .x = @intCast(sub_rows), .y = @intCast(grid_pages), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++                }
++            }
++            const topk_fn = k.qsa_local_topk orelse return error.Qwen4AttentionShape;
++            var ta: cuda.Args = .{};
++            ptrs(&ta, &.{ sc_ptr, pos0_ptr, lp_ptr, nlocal_ptr, out_pairs_ptr });
++            ints(&ta, &.{ row_off, sc_stride, g.top, g.ratio });
++            try cuda.launch.launch(topk_fn, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &ta);
++        }
++        pub fn encodeTpMergeTopk(
++            k: *const Self,
++            s: cuda.Stream,
++            g: Geometry,
++            world: usize,
++            sub_rows: usize,
++            row_off: usize,
++            gather_ptr: u64,
++            pos0_ptr: u64,
++            ids_ptr: u64,
++            nkr_ptr: u64,
++            spr_ptr: u64,
++        ) !void {
++            const merge_fn = k.qsa_merge_topk orelse return error.Qwen4AttentionShape;
++            const idw = try g.ids();
++            var a: cuda.Args = .{};
++            ptrs(&a, &.{ gather_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr });
++            ints(&a, &.{ world, sub_rows, row_off, idw, g.top, g.ratio });
++            try cuda.launch.launch(merge_fn, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++        }
++        pub fn encodeTpMergeTopkPack(
++            k: *const Self,
++            s: cuda.Stream,
++            g: Geometry,
++            world: usize,
++            sub_rows: usize,
++            row_off: usize,
++            use_u16: bool,
++            gather_ptr: u64,
++            pos0_ptr: u64,
++            ids_ptr: u64,
++            nkr_ptr: u64,
++            spr_ptr: u64,
++            pack_out_ptr: u64,
++        ) !void {
++            const f = k.qsa_merge_topk_pack orelse return error.Qwen4AttentionShape;
++            const idw = try g.ids();
++            var a: cuda.Args = .{};
++            ptrs(&a, &.{ gather_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr, pack_out_ptr });
++            ints(&a, &.{ @as(usize, @intFromBool(use_u16)), world, sub_rows, row_off, idw, g.top, g.ratio });
++            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++        }
++        pub fn encodeTpUnpackBlocks(
++            k: *const Self,
++            s: cuda.Stream,
++            g: Geometry,
++            sub_rows: usize,
++            row_off: usize,
++            use_u16: bool,
++            pack_in_ptr: u64,
++            pos0_ptr: u64,
++            ids_ptr: u64,
++            nkr_ptr: u64,
++            spr_ptr: u64,
++        ) !void {
++            const f = k.qsa_unpack_blocks orelse return error.Qwen4AttentionShape;
++            const idw = try g.ids();
++            var a: cuda.Args = .{};
++            ptrs(&a, &.{ pack_in_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr });
++            ints(&a, &.{ @as(usize, @intFromBool(use_u16)), sub_rows, row_off, idw, g.top, g.ratio });
++            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
 +        }
      };
  }
@@ -845,7 +972,7 @@ index da46fa5f..2a7866fc 100644
      };
  }
 diff --git a/zig/src/families/qwen4/cuda_gpu.zig b/zig/src/families/qwen4/cuda_gpu.zig
-index f5809697..43691b2a 100644
+index f5809697..977e1c1a 100644
 --- a/zig/src/families/qwen4/cuda_gpu.zig
 +++ b/zig/src/families/qwen4/cuda_gpu.zig
 @@ -18,6 +18,7 @@ pub fn Gpu(comptime C: type) type {
@@ -935,7 +1062,7 @@ index f5809697..43691b2a 100644
              if (sparse) {
                  out.attention = try Attention.load(b.driver, images.attention, images.batch);
                  const table = try a.alloc(f32, 3 + c.rotary / 2);
-@@ -93,10 +133,280 @@ pub fn Gpu(comptime C: type) type {
+@@ -93,10 +133,288 @@ pub fn Gpu(comptime C: type) type {
              if (Exl3 == void) return error.Qwen4RoutedLayer;
              return Exl3.bytes(reader, c, rows);
          }
@@ -1024,6 +1151,14 @@ index f5809697..43691b2a 100644
 +        }
 +        pub fn untrackW8Ptr(g: *Self, ptr: u64) void {
 +            if (Exl3 != void) if (g.exl3) |*v| v.removeW8Ptr(ptr);
++        }
++        pub fn hasCompactHeadW8(g: *const Self) bool {
++            if (Exl3 != void) if (g.exl3) |*v| return v.hasCompactHeadW8();
++            return false;
++        }
++        pub fn hasCompactHcW8(g: *const Self) bool {
++            if (Exl3 != void) if (g.exl3) |*v| return v.hasCompactHcW8();
++            return false;
 +        }
 +        pub fn tpBcastRawEmbed(g: *Self, raw_src: Tensor, h: Tensor, streams: usize) !bool {
 +            if (Tp != void) if (g.tp) |tp| return tp.bcastRawEmbed(raw_src.buffer.ptr + raw_src.offset, h.buffer.ptr + h.offset, raw_src.rows, streams);
@@ -1216,7 +1351,7 @@ index f5809697..43691b2a 100644
          pub fn usesTfp6(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
              return Tfp6 != void and @import("cuda_tfq6_pack.zig").marked(io, dir);
          }
-@@ -113,9 +423,116 @@ pub fn Gpu(comptime C: type) type {
+@@ -113,9 +431,116 @@ pub fn Gpu(comptime C: type) type {
              const packed_experts = if (g.tfp6) |*v| v else return error.Qwen4RoutedLayer;
              try packed_experts.shared(g, layer, x, acts, out);
          }
@@ -1334,7 +1469,7 @@ index f5809697..43691b2a 100644
              if (Exlr8 != void) if (g.exlr8) |*v|
                  return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
              if (Tfp6 != void) if (g.tfp6) |*v|
-@@ -127,6 +544,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -127,6 +552,7 @@ pub fn Gpu(comptime C: type) type {
              if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
              if (Routed != void) if (g.experts) |*e| e.deinit();
              if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
@@ -1342,7 +1477,7 @@ index f5809697..43691b2a 100644
              if (Exl3 != void) if (g.exl3) |*e| e.deinit();
              inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
              if (g.attention) |*k| {
-@@ -183,34 +601,115 @@ pub fn Gpu(comptime C: type) type {
+@@ -183,34 +609,115 @@ pub fn Gpu(comptime C: type) type {
              if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
              if (Exl3 != void and w.exl3_halves != 0) {
                  const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
@@ -1464,7 +1599,7 @@ index f5809697..43691b2a 100644
              for ([_]C.DeviceBuffer{ w.weight, w.scales, w.biases }) |buf| args.add(buf.ptr);
              args.add(normed.buffer.ptr + normed.offset);
              args.add(mixed.buffer.ptr + mixed.offset);
-@@ -218,6 +717,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -218,6 +725,7 @@ pub fn Gpu(comptime C: type) type {
              try C.launch.launch(g.hcn_k256.?, .{ .grid = .{ .x = 1024, .y = @intCast(low.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
          }
          pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
@@ -1472,7 +1607,7 @@ index f5809697..43691b2a 100644
              const proj = g.projection orelse return false;
              return proj.supportsFusedArgmax(w.params);
          }
-@@ -271,14 +771,16 @@ pub fn Gpu(comptime C: type) type {
+@@ -271,14 +779,16 @@ pub fn Gpu(comptime C: type) type {
              const l = state.layout.layers[layer];
              const cs = try state.current(l.conv);
              const input = try state.current(l.recurrent);
@@ -1492,7 +1627,7 @@ index f5809697..43691b2a 100644
              if (g.trace != null) for (0..x.rows) |r| {
                  const conv = try state.row(r, l.conv);
                  const recurrent = try state.row(r, l.recurrent);
-@@ -286,6 +788,43 @@ pub fn Gpu(comptime C: type) type {
+@@ -286,6 +796,43 @@ pub fn Gpu(comptime C: type) type {
                  try g.note(layer, "linear_attn", "recurrent", recurrent, 1, recurrent.len / 4, .f32, r);
              };
          }
@@ -1536,7 +1671,7 @@ index f5809697..43691b2a 100644
          fn stateView(v: anytype) Tensor {
              return .{ .buffer = v.buffer, .offset = v.offset, .rows = 1, .width = (v.len + 3) / 4, .kind = .f32 };
          }
-@@ -293,17 +832,45 @@ pub fn Gpu(comptime C: type) type {
+@@ -293,17 +840,45 @@ pub fn Gpu(comptime C: type) type {
              var problem: cfg.Problem = .{};
              const geometry = try @import("cuda_attention.zig").Geometry.of(g.c, &problem);
              const p: @import("cuda_attention.zig").Call = .{ .rows = x.rows, .start = state.base_pos, .capacity = state.layout.capacity, .eps = g.c.eps, .gate = false };
@@ -1583,7 +1718,7 @@ index f5809697..43691b2a 100644
              buffers[0] = x.buffer;
              views[0] = try view(Attention.View, &x);
              buffers[2] = w.qn.buffer;
-@@ -317,9 +884,15 @@ pub fn Gpu(comptime C: type) type {
+@@ -317,9 +892,15 @@ pub fn Gpu(comptime C: type) type {
                  buffers[i] = span.buffer;
                  views[i] = .{ .buffer = &buffers[i], .offset = span.offset, .len = span.len };
              }
@@ -1602,7 +1737,7 @@ index f5809697..43691b2a 100644
              if (g.trace != null) {
                  try g.note(layer, "self_attn", "rotary_frequencies", views[6], 1, @max(@as(usize, 1), g.c.rotary / 2), .f32, 0);
                  try g.note(layer, "self_attn", "position_base", views[1], 1, 1, .i32, 0);
-@@ -352,7 +925,8 @@ pub fn Gpu(comptime C: type) type {
+@@ -352,7 +933,8 @@ pub fn Gpu(comptime C: type) type {
          pub fn ple(g: *Self, scratch: *Scratch, w: Model.Ple, state: anytype, layer: usize, projections: Tensor, h: Tensor, gated: Tensor, normed: Tensor, cin: Tensor) !void {
              const l = state.layout.layers[layer];
              const tail = try state.current(l.ple);
@@ -1612,7 +1747,7 @@ index f5809697..43691b2a 100644
              const sums = try scratch.take(h.rows, g.c.streams, .f32);
              const buffers = [_]C.DeviceBuffer{ projections.buffer, h.buffer, w.key_norm.buffer, w.query_norm.buffer, w.conv_norm.buffer, gated.buffer, normed.buffer, sums.buffer, w.conv, tail.buffer, cin.buffer, kept.buffer };
              var views: [12]Ple.View = undefined;
-@@ -365,7 +939,7 @@ pub fn Gpu(comptime C: type) type {
+@@ -365,7 +947,7 @@ pub fn Gpu(comptime C: type) type {
              views[10] = try view(Ple.View, &cin);
              views[9] = .{ .buffer = &buffers[9], .offset = tail.offset, .len = tail.len };
              views[11] = .{ .buffer = &buffers[11], .offset = kept.offset, .len = kept.len };

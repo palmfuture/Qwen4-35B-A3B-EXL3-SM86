@@ -1,5 +1,14 @@
+# Lanes adapter (batched sampling), kv_pool reclaim, admission control, and native HTTP host
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Wires lanes adapter with batched GPU sampling (TF_QWEN4_BATCH_SAMPLE), rank-isolated paged KV/idx reclaim, admission control, and native HTTP host.
+# Files (3): zig/src/families/qwen4/lanes_adapter.zig, zig/src/families/qwen4/native_admission.zig, zig/src/families/qwen4/native_host.zig
+
 diff --git a/zig/src/families/qwen4/lanes_adapter.zig b/zig/src/families/qwen4/lanes_adapter.zig
-index d58eddc9..2c86d8ce 100644
+index d58eddc9..f2e49cd4 100644
 --- a/zig/src/families/qwen4/lanes_adapter.zig
 +++ b/zig/src/families/qwen4/lanes_adapter.zig
 @@ -7,13 +7,24 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
@@ -243,7 +252,7 @@ index d58eddc9..2c86d8ce 100644
              var count: usize = 0;
              for (windows, out, 0..) |w, result, i| {
                  const lane = try l.find(w.stream);
-@@ -300,11 +413,67 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+@@ -300,11 +413,93 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                      pen_off += w.rows();
                  }
              }
@@ -293,25 +302,51 @@ index d58eddc9..2c86d8ce 100644
 +                    if (c.windows.len > 1) {
 +                        var all_pos: [1024]u64 = undefined;
 +                        var total: usize = 0;
-+                        var can_batch = true;
++                        var all_greedy_w = true;
++                        var all_sampled_w = comptime @hasDecl(D, "drawBatchSampled");
 +                        for (c.windows) |w| {
 +                            const nr = w.rows();
-+                            if (!isGreedy(w.stream.sampling) or w.masks.len != 0 or nr > all_pos.len - total) {
-+                                can_batch = false;
++                            if (w.masks.len != 0 or nr > all_pos.len - total) {
++                                all_greedy_w = false;
++                                all_sampled_w = false;
 +                                break;
++                            }
++                            if (isGreedy(w.stream.sampling)) {
++                                all_sampled_w = false;
++                            } else {
++                                all_greedy_w = false;
 +                            }
 +                            @memcpy(all_pos[total..][0..nr], w.positions);
 +                            total += nr;
 +                        }
-+                        if (can_batch) {
++                        if (all_greedy_w) {
 +                            try c.l.d.draw(try x.subRows(0, total), 0, all_pos[0..total], null, &.{});
 +                            return;
++                        }
++                        if (comptime @hasDecl(D, "drawBatchSampled")) {
++                            const batch_sample_on = blk_bs: {
++                                if (std.c.getenv("TF_QWEN4_BATCH_SAMPLE")) |raw| {
++                                    if (raw[0] == '0' and raw[1] == 0) break :blk_bs false;
++                                }
++                                break :blk_bs true;
++                            };
++                            if (all_sampled_w and batch_sample_on) {
++                                var all_samp: [1024]L.Sampling = undefined;
++                                var so: usize = 0;
++                                for (c.windows) |w| {
++                                    const nr = w.rows();
++                                    @memset(all_samp[so..][0..nr], w.stream.sampling.?);
++                                    so += nr;
++                                }
++                                try c.l.d.drawBatchSampled(try x.subRows(0, total), 0, all_pos[0..total], all_samp[0..total]);
++                                return;
++                            }
 +                        }
 +                    }
                      var off: usize = 0;
                      for (c.windows) |w| {
                          try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
-@@ -312,12 +481,10 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+@@ -312,12 +507,10 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                      }
                  }
              };
@@ -325,7 +360,7 @@ index d58eddc9..2c86d8ce 100644
                  if (all_greedy) {
                      for (windows) |w| {
                          if (!isGreedy(w.stream.sampling) or w.masks.len != 0) {
-@@ -331,8 +498,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+@@ -331,8 +524,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                      used_fused = true;
                  }
              }
@@ -336,7 +371,7 @@ index d58eddc9..2c86d8ce 100644
              l.d.read(0, sampled[0..count]) catch |err| {
                  l.e.fail();
                  return err;
-@@ -352,7 +519,16 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
+@@ -352,7 +545,16 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                  for (path, 0..) |row, i| if (row != i) return error.Qwen4KeepPath;
                  _ = try l.find(w.stream);
              }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared configuration for Qwen4-35B-A3B-EXL3-SM86 (v1.0, patched TensorFold for sm_86, 2 or 4 GPUs).
+# Shared configuration for Qwen4-35B-A3B-EXL3-SM86 (v1.1, patched TensorFold for sm_86, 2 or 4 GPUs).
 # Override via environment variables or a local .env file (CLI env vars always win over .env).
 _ENV_FILE="$(dirname "${BASH_SOURCE[0]}")/../.env"
 if [[ -f "$_ENV_FILE" ]]; then
@@ -80,7 +80,7 @@ if [[ -z "${SPLIT:-}" ]]; then
     2:3.5:*|2:3.50:*) SPLIT="100,156" ;;
     2:4:*|2:4.0:*|2:4.00:*) SPLIT="104,152" ;;
     4:3.5:1|4:3.50:1) SPLIT="20,79,79,78" ;;
-    4:4:1|4:4.0:1|4:4.00:1) SPLIT="22,78,78,78" ;;
+    4:4:1|4:4.0:1|4:4.00:1) SPLIT="28,76,76,76" ;;
     4:3.5:*|4:3.50:*) SPLIT="32,75,75,74" ;;
     4:4:*|4:4.0:*|4:4.00:*) SPLIT="36,74,73,73" ;;
     2:*) SPLIT="100,156" ;;
@@ -127,9 +127,10 @@ ROLLBACK="${ROLLBACK:-5}"
 DENSE_W8="${DENSE_W8:-1}"
 P2P_KV="${P2P_KV:-1}"
 DIRECT_PARTIAL="${DIRECT_PARTIAL:-1}"
-MTP_DRAFTS="${MTP_DRAFTS:-3}"
+MTP_DRAFTS="${MTP_DRAFTS:-5}"
 MTP_MULTI="${MTP_MULTI:-1}"
 MTP_ADAPTIVE="${MTP_ADAPTIVE:-${TF_QWEN4_MTP_ADAPTIVE:-1}}"
+MTP_ADAPTIVE_CAPS="${MTP_ADAPTIVE_CAPS:-${TF_QWEN4_MTP_ADAPTIVE_CAPS:-5,4,3,3}}"
 KV_DTYPE="${KV_DTYPE:-${TF_QWEN4_KV_DTYPE:-nvfp4}}"
 KV_PAGES="${KV_PAGES:-${TF_QWEN4_KV_PAGES:-256}}"
 KV_RESERVE_MIB="${KV_RESERVE_MIB:-${TF_QWEN4_KV_RESERVE_MIB:-}}"
@@ -154,7 +155,20 @@ TP_HC="${TP_HC:-${TF_QWEN4_TP_HC:-}}"
 LOCAL_KV="${LOCAL_KV:-${TF_QWEN4_LOCAL_KV:-}}"
 P2P_DMA="${P2P_DMA:-${TF_QWEN4_P2P_DMA:-1}}"
 HC_W8="${HC_W8:-${TF_QWEN4_HC_W8:-1}}"
-PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-4}"
+if [[ -z "${PROMPT_CACHE_GIB:-}" ]]; then
+  case "$RANKS" in
+    4) PROMPT_CACHE_GIB="8" ;;
+    *) PROMPT_CACHE_GIB="4" ;;
+  esac
+fi
+PREFILL_ORDER="${PREFILL_ORDER:-${TENSORFOLD_PREFILL_ORDER:-srpt}}"
+COMPACT_R0_VRAM="${COMPACT_R0_VRAM:-${TF_QWEN4_COMPACT_R0_VRAM:-1}}"
+P2P_KV_BALANCED="${P2P_KV_BALANCED:-${TF_QWEN4_P2P_KV_BALANCED:-1}}"
+UNIFIED_IDX="${UNIFIED_IDX:-${TF_QWEN4_UNIFIED_IDX:-1}}"
+DIST_QSA="${DIST_QSA:-${TF_QWEN4_DIST_QSA:-1}}"
+GRAPH_BKT_STEP="${GRAPH_BKT_STEP:-${TF_QWEN4_GRAPH_BKT_STEP:-65536}}"
+BATCH_QSA_EAGER="${BATCH_QSA_EAGER:-${TF_QWEN4_BATCH_QSA_EAGER:-1}}"
+BATCH_SAMPLE="${BATCH_SAMPLE:-${TF_QWEN4_BATCH_SAMPLE:-1}}"
 PROFILE="${PROFILE:-0}"
 PIDFILE="${PIDFILE:-/tmp/qwen4-exl3-tf-${PORT}.pid}"
 LOGFILE="${LOGFILE:-/tmp/qwen4-exl3-tf-${PORT}.log}"
