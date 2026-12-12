@@ -8,7 +8,7 @@
 # Files (5): zig/src/families/qwen4/cuda_attention.zig, zig/src/families/qwen4/cuda_experts.zig, zig/src/families/qwen4/cuda_gdn.zig, zig/src/families/qwen4/cuda_gpu.zig, zig/src/families/qwen4/gpu_ops.zig
 
 diff --git a/zig/src/families/qwen4/cuda_attention.zig b/zig/src/families/qwen4/cuda_attention.zig
-index a501ecb0..602f1fd5 100644
+index a501ecb0..35996446 100644
 --- a/zig/src/families/qwen4/cuda_attention.zig
 +++ b/zig/src/families/qwen4/cuda_attention.zig
 @@ -34,6 +34,7 @@ pub const Geometry = struct {
@@ -54,7 +54,7 @@ index a501ecb0..602f1fd5 100644
      return .{ .score_stride = stride, .chunks = chunks, .sparse = sparse, .bytes = .{
          try mul(&.{ p.rows, g.projectionWidth(), 2 }),    4,                                    1024,                          1024,                                                 g.index_dim * 4,                           g.index_dim * 4,                                                          @max(@as(usize, 4), g.rotary * 2),
          query,                                            key,                                  key,                           try mul(&.{ p.rows, g.index_heads, g.index_dim, 2 }), try mul(&.{ p.capacity, g.index_dim, 2 }), @max(@as(usize, 2), try mul(&.{ p.capacity / g.ratio, g.index_dim, 2 })), if (sparse) try mul(&.{ p.rows, stride, 4 }) else 4,
-@@ -73,10 +83,120 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -73,10 +83,122 @@ pub fn Kernels(comptime cuda: type) type {
      return struct {
          const Self = @This();
          pub const View = struct { buffer: *const cuda.DeviceBuffer, offset: usize = 0, len: usize };
@@ -144,7 +144,9 @@ index a501ecb0..602f1fd5 100644
 +        qsa_scores_gen_paged: ?cuda.Function = null,
 +        qsa_scores_tc_paged: ?cuda.Function = null,
 +        qsa_scores_local: ?cuda.Function = null,
++        qsa_scores_local_f4: ?cuda.Function = null,
 +        qsa_scores_tc_local: ?cuda.Function = null,
++        use_scores_local_f4: bool = true,
 +        qsa_local_topk: ?cuda.Function = null,
 +        qsa_merge_topk: ?cuda.Function = null,
 +        qsa_merge_topk_pack: ?cuda.Function = null,
@@ -175,7 +177,7 @@ index a501ecb0..602f1fd5 100644
          pub fn load(d: *const cuda.Driver, attention: []const u8, batch: []const u8) !Self {
              var a = try cuda.Module.load(d, attention);
              errdefer a.unload();
-@@ -89,6 +209,95 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -89,6 +211,99 @@ pub fn Kernels(comptime cuda: type) type {
                  if (try out.f[i].attribute(.max_threads_per_block) < n) return error.Qwen4AttentionThreads;
              }
              try out.f[4].allowDynamicShared(shared);
@@ -210,6 +212,7 @@ index a501ecb0..602f1fd5 100644
 +            out.qsa_scores_gen_paged = a.function("fn_qsa_scores_gen_paged") catch null;
 +            out.qsa_scores_tc_paged = a.function("fn_qsa_scores_tc_paged") catch null;
 +            out.qsa_scores_local = a.function("fn_qsa_scores_local") catch null;
++            out.qsa_scores_local_f4 = a.function("fn_qsa_scores_local_f4") catch null;
 +            out.qsa_scores_tc_local = a.function("fn_qsa_scores_tc_local") catch null;
 +            out.qsa_local_topk = b.function("fn_qsa_local_topk") catch null;
 +            out.qsa_merge_topk = b.function("fn_qsa_merge_topk") catch null;
@@ -253,6 +256,9 @@ index a501ecb0..602f1fd5 100644
 +            if (proc.get("TF_QWEN4_QSA_SCORES_TC")) |raw| {
 +                if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) out.use_scores_tc = false;
 +            }
++            if (proc.get("TF_QWEN4_QSA_DECODE_F4")) |raw| {
++                if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) out.use_scores_local_f4 = false;
++            }
 +            if (proc.get("TF_QWEN4_QSA_Q4_SPARSE")) |raw| {
 +                if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) out.use_q4_sparse = false;
 +            }
@@ -271,7 +277,7 @@ index a501ecb0..602f1fd5 100644
              return out;
          }
          pub fn close(k: *Self, s: cuda.Stream) !void {
-@@ -99,7 +308,20 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -99,7 +314,20 @@ pub fn Kernels(comptime cuda: type) type {
              k.* = undefined;
          }
          fn go(k: *const Self, s: cuda.Stream, index: usize, grid: [3]usize, threads: u32, args: *cuda.Args) !void {
@@ -293,7 +299,7 @@ index a501ecb0..602f1fd5 100644
          }
          fn ints(a: *cuda.Args, values: []const usize) void {
              for (values) |v| a.add(@as(c_int, @intCast(v)));
-@@ -108,8 +330,11 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -108,8 +336,11 @@ pub fn Kernels(comptime cuda: type) type {
              for (pointers) |v| a.add(v);
          }
          pub fn encode(k: *const Self, s: cuda.Stream, g: Geometry, p: Call, views: [23]View) !void {
@@ -306,7 +312,7 @@ index a501ecb0..602f1fd5 100644
              var pointers: [23]u64 = undefined;
              var ranges: [23]wo.Range = undefined;
              for (views, z.bytes, 0..) |v, need, i| {
-@@ -138,30 +363,531 @@ pub fn Kernels(comptime cuda: type) type {
+@@ -138,30 +369,534 @@ pub fn Kernels(comptime cuda: type) type {
              ints(&a, &.{ p.rows, g.index_dim, g.rotary / 2, g.ratio });
              try k.go(s, 1, .{ p.rows / g.ratio + 2, 1, 1 }, 128, &a);
              if (z.sparse) {
@@ -774,7 +780,10 @@ index a501ecb0..602f1fd5 100644
 +                    ints(&a, &.{ sub_rows, row_off, sc_stride, g.index_heads, g.ratio, g.top });
 +                    try cuda.launch.launch(k.qsa_scores_tc_local.?, .{ .grid = .{ .x = @intCast((sub_rows + 15) / 16), .y = @intCast(grid_pages), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
 +                } else {
-+                    const sc_fn = k.qsa_scores_local orelse return error.Qwen4AttentionShape;
++                    const sc_fn = if (k.use_scores_local_f4 and k.qsa_scores_local_f4 != null)
++                        k.qsa_scores_local_f4.?
++                    else
++                        k.qsa_scores_local orelse return error.Qwen4AttentionShape;
 +                    var a: cuda.Args = .{};
 +                    ptrs(&a, &.{ iq_ptr, local_pooled_ptr, pos0_ptr, sc_ptr, lp_ptr, nlocal_ptr });
 +                    a.add(page_stride);
@@ -806,7 +815,7 @@ index a501ecb0..602f1fd5 100644
 +            var a: cuda.Args = .{};
 +            ptrs(&a, &.{ gather_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr });
 +            ints(&a, &.{ world, sub_rows, row_off, idw, g.top, g.ratio });
-+            try cuda.launch.launch(merge_fn, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++            try cuda.launch.launch(merge_fn, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 512 } }, s, &a);
 +        }
 +        pub fn encodeTpMergeTopkPack(
 +            k: *const Self,
@@ -828,7 +837,7 @@ index a501ecb0..602f1fd5 100644
 +            var a: cuda.Args = .{};
 +            ptrs(&a, &.{ gather_ptr, pos0_ptr, ids_ptr, nkr_ptr, spr_ptr, pack_out_ptr });
 +            ints(&a, &.{ @as(usize, @intFromBool(use_u16)), world, sub_rows, row_off, idw, g.top, g.ratio });
-+            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, s, &a);
++            try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(sub_rows), .y = 1, .z = 1 }, .block = .{ .x = 512 } }, s, &a);
 +        }
 +        pub fn encodeTpUnpackBlocks(
 +            k: *const Self,

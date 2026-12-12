@@ -44,10 +44,10 @@ index 102a29c1..73beeaf0 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
-index 8c98d7bb..dd93a060 100644
+index 8c98d7bb..a9d228f7 100644
 --- a/zig/src/families/qwen4/cuda_draw.zig
 +++ b/zig/src/families/qwen4/cuda_draw.zig
-@@ -4,12 +4,17 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -4,12 +4,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
      const Tensor = @import("arena.zig").Arena(B).Tensor;
      return struct {
          const Self = @This();
@@ -55,6 +55,7 @@ index 8c98d7bb..dd93a060 100644
          backend: *B,
          vocab: usize,
          rows: usize,
++        meta_rows: usize,
          words: usize,
          output: B.Buffer = undefined,
          meta: B.Buffer = undefined,
@@ -65,7 +66,7 @@ index 8c98d7bb..dd93a060 100644
          sample: C.Module = undefined,
          argmax: C.Module = undefined,
          modules: usize = 0,
-@@ -17,10 +22,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -17,15 +23,27 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
          draws: C.sample.Draws = undefined,
          greedy: C.Function = undefined,
          mask: C.Function = undefined,
@@ -75,10 +76,14 @@ index 8c98d7bb..dd93a060 100644
 +        tg_masks: ?B.Buffer = null,
          pub fn bytes(vocab: usize, rows: usize, streams: usize) !usize {
 -            if (vocab == 0 or rows == 0 or rows > 128 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
-+            if (vocab == 0 or rows == 0 or rows > 1024 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
-             const metadata = try std.math.mul(usize, rows, @sizeOf(C.sample.Rule) + 4 + 4 * ((vocab + 31) / 32));
+-            const metadata = try std.math.mul(usize, rows, @sizeOf(C.sample.Rule) + 4 + 4 * ((vocab + 31) / 32));
 -            return std.math.add(usize, metadata, try std.math.mul(usize, try std.math.add(usize, rows, streams), 4));
-+            var total = try std.math.add(usize, metadata, try std.math.mul(usize, try std.math.add(usize, rows, streams), 4));
++            if (vocab == 0 or rows == 0 or rows > 1024 or streams == 0 or streams > 128 or rows > std.math.maxInt(i32) / vocab) return error.Qwen4DrawShape;
++            const meta_rows = try std.math.add(usize, rows, streams);
++            const rp_meta = try std.math.mul(usize, meta_rows, @sizeOf(C.sample.Rule) + 4);
++            const mask_meta = try std.math.mul(usize, rows, 4 * ((vocab + 31) / 32));
++            const metadata = try std.math.add(usize, rp_meta, mask_meta);
++            var total = try std.math.add(usize, metadata, try std.math.mul(usize, meta_rows, 4));
 +            if (TG.enabledFromEnv()) {
 +                total = try std.math.add(usize, total, try std.math.mul(usize, vocab, TG.num_tables * 4) + rows);
 +            }
@@ -86,26 +91,35 @@ index 8c98d7bb..dd93a060 100644
          }
          pub fn load(b: *B, vocab: usize, rows: usize, streams: usize, sample: []const u8, argmax: []const u8) !Self {
              _ = try bytes(vocab, rows, streams);
-@@ -34,15 +47,88 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+             try b.enter();
+-            var out: Self = .{ .backend = b, .vocab = vocab, .rows = rows, .words = (vocab + 31) / 32 };
++            const meta_rows = rows + streams;
++            var out: Self = .{ .backend = b, .vocab = vocab, .rows = rows, .meta_rows = meta_rows, .words = (vocab + 31) / 32 };
+             errdefer out.deinitDrained();
+             out.sample = try C.Module.load(b.driver, sample);
+             out.modules = 1;
+@@ -34,15 +52,88 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              out.draws = try C.sample.Draws.resolve(out.sample);
              if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
              out.mask = try out.sample.function("tf_grammar_mask");
 +            out.tg_fn = out.sample.function("tf_thai_guard_rows") catch null;
              out.greedy = try out.argmax.function("tf_argmax_rows_i32_kernel");
              if (try out.mask.attribute(.max_threads_per_block) < 256 or try out.greedy.attribute(.max_threads_per_block) < 256 or try out.draws.draw_rows_fn.?.attribute(.max_threads_per_block) < 1024) return error.Qwen4DrawThreads;
-             out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
+-            out.meta = try b.allocate(rows * (@sizeOf(C.sample.Rule) + 4 + out.words * 4));
++            out.meta = try b.allocate(meta_rows * (@sizeOf(C.sample.Rule) + 4) + rows * out.words * 4);
              out.buffers = 1;
-             out.output = try b.allocate((rows + streams) * 4);
+-            out.output = try b.allocate((rows + streams) * 4);
++            out.output = try b.allocate(meta_rows * 4);
              out.buffers = 2;
 +            if (out.draws.slices != null) {
 +                out.slice_scratch = try b.allocate(rows * C.sample.Draws.row_scratch);
 +            }
 +            var h_rules_raw: ?*anyopaque = null;
-+            if (b.driver.api.cuMemHostAlloc(&h_rules_raw, rows * @sizeOf(C.sample.Rule), C.abi.host_alloc_portable) == C.abi.success) {
++            if (b.driver.api.cuMemHostAlloc(&h_rules_raw, meta_rows * @sizeOf(C.sample.Rule), C.abi.host_alloc_portable) == C.abi.success) {
 +                out.h_rules = @ptrCast(@alignCast(h_rules_raw.?));
 +            }
 +            var h_pos_raw: ?*anyopaque = null;
-+            if (b.driver.api.cuMemHostAlloc(&h_pos_raw, rows * 4, C.abi.host_alloc_portable) == C.abi.success) {
++            if (b.driver.api.cuMemHostAlloc(&h_pos_raw, meta_rows * 4, C.abi.host_alloc_portable) == C.abi.success) {
 +                out.h_pos = @ptrCast(@alignCast(h_pos_raw.?));
 +            }
              return out;
@@ -175,7 +189,7 @@ index 8c98d7bb..dd93a060 100644
              if (d.buffers == 2) d.backend.release(d.output);
              if (d.buffers > 0) d.backend.release(d.meta);
              if (d.modules == 2) d.argmax.unload();
-@@ -59,7 +145,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -59,7 +150,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
              if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
              try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
@@ -184,7 +198,16 @@ index 8c98d7bb..dd93a060 100644
              for (positions, 0..) |p, i| {
                  if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                  pos[i] = @intCast(p - 1);
-@@ -78,11 +164,25 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -68,7 +159,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+             const ptr = try logits.buffer.at(logits.offset);
+             const output = try d.output.at(offset);
+             if (bits.len > 0) {
+-                const off = d.rows * (@sizeOf(C.sample.Rule) + 4);
++                const off = d.meta_rows * (@sizeOf(C.sample.Rule) + 4);
+                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(bits));
+                 var args: C.Args = .{};
+                 args.add(ptr);
+@@ -78,11 +169,26 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
              if (C.sample.ruleFor(sampling)) |rule| {
@@ -194,9 +217,10 @@ index 8c98d7bb..dd93a060 100644
 -                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
 -                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
 +                const raw_row = offset / 4;
-+                const row_off = if (raw_row + n <= d.rows) raw_row else 0;
++                if (raw_row + n > d.meta_rows) return error.Qwen4DrawShape;
++                const row_off = raw_row;
 +                const rule_off = row_off * @sizeOf(C.sample.Rule);
-+                const pos_off = d.rows * @sizeOf(C.sample.Rule) + row_off * 4;
++                const pos_off = d.meta_rows * @sizeOf(C.sample.Rule) + row_off * 4;
 +                if (d.h_rules != null and d.h_pos != null) {
 +                    const hr = d.h_rules.? + row_off;
 +                    const hp = d.h_pos.? + row_off;
@@ -215,7 +239,7 @@ index 8c98d7bb..dd93a060 100644
              } else {
                  var args: C.Args = .{};
                  args.add(ptr);
-@@ -94,6 +194,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -94,6 +200,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
          }
@@ -236,7 +260,7 @@ index 8c98d7bb..dd93a060 100644
 +            try d.backend.enter();
 +            const ptr = try logits.buffer.at(logits.offset);
 +            const output = try d.output.at(offset);
-+            const off = d.rows * @sizeOf(C.sample.Rule);
++            const off = d.meta_rows * @sizeOf(C.sample.Rule);
 +            if (d.h_rules != null and d.h_pos != null) {
 +                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.meta.ptr, @ptrCast(d.h_rules.?), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_rules");
 +                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(off), @ptrCast(d.h_pos.?), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_pos");

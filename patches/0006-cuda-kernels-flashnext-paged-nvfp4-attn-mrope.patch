@@ -8,7 +8,7 @@
 # Files (6): zig/kernels/cuda/flashnext_attn.cu, zig/kernels/cuda/flashnext_attn_lanes.cuh, zig/kernels/cuda/flashnext_batch.cu, zig/kernels/cuda/flashnext_pages.cuh, zig/kernels/cuda/flashnext_qsa_tile.cuh, zig/src/families/flashnext/forward_graph.zig
 
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 45ddf68f..77304723 100644
+index 45ddf68f..0576c81e 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
 @@ -3,6 +3,8 @@
@@ -142,7 +142,7 @@ index 45ddf68f..77304723 100644
  // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
  template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
  __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_bfloat16* KC,
-@@ -578,8 +602,2152 @@ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16*, const __nv
+@@ -578,8 +602,2253 @@ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16*, const __nv
  extern "C" __global__ void __launch_bounds__(256)
      fn_qsa_scores_paged(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
                          const int* POS0, float* SC, int NB, int RATIO, int TOP, int rows,
@@ -1742,6 +1742,107 @@ index 45ddf68f..77304723 100644
 +    }
 +}
 +
++// Distributed local QSA scoring (decode / small R):
++// Bank-conflict-free float4 smem Q (+ HI==4 unrolled path), bfloat162 unpack,
++// and coalesced 64-thread SC write. Bit-exact with fn_qsa_scores_local.
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_local_f4(
++    const __nv_bfloat16* __restrict__ IQ,
++    const __nv_bfloat16* __restrict__ LOCAL_POOLED,
++    const int* __restrict__ POS0,
++    float* __restrict__ SC,
++    const LocalPage* __restrict__ LP,
++    const int* __restrict__ NLOCAL_PTR,
++    long long PAGE_STRIDE,
++    int ROW_OFF, int SC_STRIDE, int HI, int RATIO, int TOP) {
++    flashnext_pdl::enter();
++    constexpr int DI = 128;
++    const int lp = blockIdx.y;
++    const int nlocal = NLOCAL_PTR[0];
++    if (lp >= nlocal) return;
++    const int r = blockIdx.x;
++    const int complete = (POS0[0] + ROW_OFF + r + 1) / RATIO;
++    const LocalPage page = LP[lp];
++    const int gb0 = page.global_page * 64;
++    if (complete <= TOP || gb0 >= complete) return;
++
++    __shared__ float4 qs[8][32];
++    __shared__ float s_sc[64];
++    const int tid = threadIdx.x;
++
++    const __nv_bfloat16* iq_row = IQ + static_cast<long long>(r) * HI * DI;
++    for (int e = tid; e < HI * 32; e += blockDim.x) {
++        const uint2 qraw = *reinterpret_cast<const uint2*>(iq_row + e * 4);
++        const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&qraw);
++        const float2 a = __bfloat1622float2(q2[0]);
++        const float2 b = __bfloat1622float2(q2[1]);
++        qs[e >> 5][e & 31] = make_float4(a.x, a.y, b.x, b.y);
++    }
++    __syncthreads();
++
++    const int warp = tid >> 5, lane = tid & 31;
++    const float scale = __fsqrt_rn(static_cast<float>(DI));
++    const __nv_bfloat16* page_base = LOCAL_POOLED + static_cast<long long>(page.local_id) * PAGE_STRIDE;
++    uint2 raw[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int in_p = warp * 8 + i;
++        const int gb = gb0 + in_p;
++        if (gb < complete) {
++            raw[i] = *reinterpret_cast<const uint2*>(page_base + static_cast<long long>(in_p) * DI + 4 * lane);
++        } else {
++            raw[i] = make_uint2(0, 0);
++        }
++    }
++
++    if (HI == 4) {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int in_p = warp * 8 + i;
++            if (gb0 + in_p >= complete) break;
++            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&raw[i]);
++            const float2 kf0 = __bfloat1622float2(k2[0]);
++            const float2 kf1 = __bfloat1622float2(k2[1]);
++            float total = 0.0f;
++#pragma unroll
++            for (int h = 0; h < 4; ++h) {
++                const float4 qh = qs[h][lane];
++                float p = 0.0f;
++                p = __fmaf_rn(kf0.x, qh.x, p);
++                p = __fmaf_rn(kf0.y, qh.y, p);
++                p = __fmaf_rn(kf1.x, qh.z, p);
++                p = __fmaf_rn(kf1.y, qh.w, p);
++                total = __fadd_rn(total, fmaxf(warp_sum(p), 0.0f));
++            }
++            if (lane == 0) s_sc[in_p] = __fdiv_rn(total, scale);
++        }
++    } else {
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int in_p = warp * 8 + i;
++            if (gb0 + in_p >= complete) break;
++            const __nv_bfloat162* k2 = reinterpret_cast<const __nv_bfloat162*>(&raw[i]);
++            const float2 kf0 = __bfloat1622float2(k2[0]);
++            const float2 kf1 = __bfloat1622float2(k2[1]);
++            float total = 0.0f;
++            for (int h = 0; h < HI; ++h) {
++                const float4 qh = qs[h][lane];
++                float p = 0.0f;
++                p = __fmaf_rn(kf0.x, qh.x, p);
++                p = __fmaf_rn(kf0.y, qh.y, p);
++                p = __fmaf_rn(kf1.x, qh.z, p);
++                p = __fmaf_rn(kf1.y, qh.w, p);
++                total = __fadd_rn(total, fmaxf(warp_sum(p), 0.0f));
++            }
++            if (lane == 0) s_sc[in_p] = __fdiv_rn(total, scale);
++        }
++    }
++
++    __syncthreads();
++    if (tid < 64 && gb0 + tid < complete) {
++        SC[static_cast<long long>(r) * SC_STRIDE + lp * 64 + tid] = s_sc[tid];
++    }
++}
++
 +// Distributed local QSA Tensor Core scoring (prefill R >= 16): 100% local VRAM + cp.async, 1 CTA = (16 rows, 1 local page).
 +extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc_local(
 +    const __nv_bfloat16* __restrict__ IQ,
@@ -2317,7 +2418,7 @@ index 5e37f99c..eecb2e72 100644
 +                                       IdxPg{});
  }
 diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
-index bb09f36f..06c123ea 100644
+index bb09f36f..4a5eb9ec 100644
 --- a/zig/kernels/cuda/flashnext_batch.cu
 +++ b/zig/kernels/cuda/flashnext_batch.cu
 @@ -560,6 +560,501 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const flo
@@ -2449,7 +2550,7 @@ index bb09f36f..06c123ea 100644
 +
 +// Distributed QSA stage 2: merge world * top (<= 2048) pairs in shared memory, bit-exact tie-break by
 +// smallest global_block_id, bitonic sort ascending, and emit ids / nkr / spr.
-+extern "C" __global__ void __launch_bounds__(1024) fn_qsa_merge_topk(
++extern "C" __global__ void __launch_bounds__(512) fn_qsa_merge_topk(
 +    const uint2* __restrict__ gather_buf,
 +    const int* __restrict__ pos0,
 +    int* __restrict__ ids,
@@ -2601,7 +2702,7 @@ index bb09f36f..06c123ea 100644
 +
 +// Distributed QSA stage 2 (prefill gather-to-R0): merge world * top pairs, emit local ids/nkr/spr,
 +// and simultaneously emit packed block IDs (u16 when use_u16!=0, else u32) for compact broadcast to peers.
-+extern "C" __global__ void __launch_bounds__(1024) fn_qsa_merge_topk_pack(
++extern "C" __global__ void __launch_bounds__(512) fn_qsa_merge_topk_pack(
 +    const uint2* __restrict__ gather_buf,
 +    const int* __restrict__ pos0,
 +    int* __restrict__ ids,

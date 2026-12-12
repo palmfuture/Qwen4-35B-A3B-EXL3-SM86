@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve Qwen4-35B-A3B EXL3 (3.5 or 4.0 bpw) with patched TensorFold (v1.1) on sm_86 (2 or 4 GPUs).
+# Serve Qwen4-35B-A3B EXL3 (3.5 or 4.0 bpw) with patched TensorFold (v1.2) on sm_86 (2 or 4 GPUs).
 # Usage:
 #   ./start.sh                            4x 3060, 3.5 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 8 GiB, Adaptive MTP (k=1..5)
 #   BPW=4.0 ./start.sh                    4x 3060, 4.0 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 8 GiB, Adaptive MTP (k=1..5)

@@ -9,10 +9,10 @@
 
 diff --git a/zig/src/families/qwen4/cuda_tp.zig b/zig/src/families/qwen4/cuda_tp.zig
 new file mode 100644
-index 00000000..783d0c40
+index 00000000..6bfd7c40
 --- /dev/null
 +++ b/zig/src/families/qwen4/cuda_tp.zig
-@@ -0,0 +1,6167 @@
+@@ -0,0 +1,6172 @@
 +//! Real TP2 / TP4 sharding for Qwen4-35B-A3B EXL3 on CUDA (GDN, QSA, Shared Expert, HyperConnection).
 +const std = @import("std");
 +const cfg = @import("config.zig");
@@ -5067,6 +5067,7 @@ index 00000000..783d0c40
 +                }
 +
 +                // Phase 2: Distributed local scoring + local top-K + 1-shot P2P All-Gather + parallel merge.
++                var seg_used_pack = false;
 +                if (z.sparse) {
 +                    const max_local_pages: usize = if (s.in_graph_capture)
 +                        @max(@as(usize, 1), @min((z.score_stride + 63) / 64, s.idx_pages_per_gpu))
@@ -5091,7 +5092,6 @@ index 00000000..783d0c40
 +                        const msg_bytes = sub_rows * qsa_geom.top * 8;
 +                        const gather_bytes = align256(s.world * msg_bytes);
 +                        const has_prev_round = (r_off > 0) or (seg_idx > 0);
-+                        const has_more_chunks = (r_off + sub_rows < n);
 +                        const use_pack_gather = !s.in_graph_capture and sub_rows >= 16 and ak0.qsa_merge_topk_pack != null and ak0.qsa_unpack_blocks != null;
 +
 +                        // If the prior chunk used Gather-to-R0, Rank 0 must wait until peers finished
@@ -5102,6 +5102,8 @@ index 00000000..783d0c40
 +                            for (1..s.world) |peer| {
 +                                try r0.stream.wait(s.ranks[peer].ev_kv2);
 +                            }
++                            prev_used_pack = false;
++                            seg_used_pack = false;
 +                        }
 +
 +                        // 2a. Local score + local top-K on each GPU (100% local VRAM + cp.async).
@@ -5230,7 +5232,8 @@ index 00000000..783d0c40
 +                            }
 +
 +                            // Peers 1..world-1 pull compact packed block IDs (1-2 MiB) and unpack locally.
-+                            const need_r0_pack_wait = has_more_chunks or has_next_seg;
++                            // Always record peer pull completion so Rank 0 can explicitly synchronize
++                            // after Phase 3 (zero extra latency, self-contained across segments and layers).
 +                            idx_d = s.world;
 +                            while (idx_d > 1) {
 +                                idx_d -= 1;
@@ -5241,7 +5244,7 @@ index 00000000..783d0c40
 +                                try rk.stream.wait(s.ranks[0].ev_kv);
 +                                const my_pack = rk.qsa_work + work_offs[13];
 +                                try copyDtoD(driver, my_pack, r0_pack, pack_bytes, rk.stream);
-+                                if (need_r0_pack_wait) try rk.ev_kv2.record(rk.stream);
++                                try rk.ev_kv2.record(rk.stream);
 +                                try ak.encodeTpUnpackBlocks(
 +                                    rk.stream,
 +                                    qsa_geom,
@@ -5256,14 +5259,8 @@ index 00000000..783d0c40
 +                                );
 +                            }
 +                            try s.ranks[0].ctx.makeCurrent();
-+                            if (!has_more_chunks and has_next_seg) {
-+                                // Ensure Rank 0 does not start the next segment and overwrite r0_pack
-+                                // while peers are still pulling r0_pack from this segment.
-+                                for (1..s.world) |peer| {
-+                                    try s.ranks[0].stream.wait(s.ranks[peer].ev_kv2);
-+                                }
-+                            }
 +                            prev_used_pack = true;
++                            seg_used_pack = true;
 +                            r_off += sub_rows;
 +                            continue;
 +                        } else {
@@ -5369,6 +5366,14 @@ index 00000000..783d0c40
 +                    pa.add(@as(c_int, 256));
 +                    pa.add(@as(c_int, 0));
 +                    try C.launch.launch(pwk.f[0], .{ .grid = .{ .x = @intCast((n * y_w + 255) / 256) }, .block = .{ .x = 256 } }, rk.stream, &pa);
++                }
++                if (seg_used_pack) {
++                    // Self-contained cross-segment / cross-layer barrier: overlaps with Phase 3 above,
++                    // ensuring Rank 0 never reuses r0_pack before all peers finish pulling it.
++                    try s.ranks[0].ctx.makeCurrent();
++                    for (1..s.world) |peer| {
++                        try s.ranks[0].stream.wait(s.ranks[peer].ev_kv2);
++                    }
 +                }
 +                return;
 +            }
