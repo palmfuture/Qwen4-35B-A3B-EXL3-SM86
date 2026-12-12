@@ -9,10 +9,10 @@
 
 diff --git a/zig/src/families/qwen4/cuda_tp.zig b/zig/src/families/qwen4/cuda_tp.zig
 new file mode 100644
-index 00000000..839b42a6
+index 00000000..783d0c40
 --- /dev/null
 +++ b/zig/src/families/qwen4/cuda_tp.zig
-@@ -0,0 +1,6142 @@
+@@ -0,0 +1,6167 @@
 +//! Real TP2 / TP4 sharding for Qwen4-35B-A3B EXL3 on CUDA (GDN, QSA, Shared Expert, HyperConnection).
 +const std = @import("std");
 +const cfg = @import("config.zig");
@@ -5085,12 +5085,24 @@ index 00000000..839b42a6
 +                    const page_stride: i64 = @intCast(s.idx_page_bytes / 2);
 +
 +                    var r_off: usize = 0;
++                    var prev_used_pack = false;
 +                    while (r_off < n) {
 +                        const sub_rows = @min(chunk_rows, n - r_off);
 +                        const msg_bytes = sub_rows * qsa_geom.top * 8;
 +                        const gather_bytes = align256(s.world * msg_bytes);
 +                        const has_prev_round = (r_off > 0) or (seg_idx > 0);
-+                        const has_next_round = (r_off + sub_rows < n) or has_next_seg;
++                        const has_more_chunks = (r_off + sub_rows < n);
++                        const use_pack_gather = !s.in_graph_capture and sub_rows >= 16 and ak0.qsa_merge_topk_pack != null and ak0.qsa_unpack_blocks != null;
++
++                        // If the prior chunk used Gather-to-R0, Rank 0 must wait until peers finished
++                        // pulling r0_pack (which aliases sc_ptr) before Phase 2a overwrites sc_ptr.
++                        if (prev_used_pack) {
++                            const r0 = &s.ranks[0];
++                            try r0.ctx.makeCurrent();
++                            for (1..s.world) |peer| {
++                                try r0.stream.wait(s.ranks[peer].ev_kv2);
++                            }
++                        }
 +
 +                        // 2a. Local score + local top-K on each GPU (100% local VRAM + cp.async).
 +                        idx_d = s.world;
@@ -5126,8 +5138,17 @@ index 00000000..839b42a6
 +                                my_pairs,
 +                                page_stride,
 +                            );
-+                            if (s.in_graph_capture and has_prev_round) {
-+                                try s.p2pSignalAllPeers(r);
++                            if (s.in_graph_capture) {
++                                if (has_prev_round) try s.p2pSignalAllPeers(r);
++                            } else if (use_pack_gather) {
++                                // Peers push into Rank 0 qsa_work: signal after Rank 0 finishes any
++                                // prior segment Phase 3 (dense or sparse) and current Phase 2a.
++                                if (r == 0) try rk.ev_kv2.record(rk.stream);
++                            } else {
++                                // Eager all-gather: every rank receives peer pushes into rk.qsa_work.
++                                // Signal after Phase 2a so peers wait until prior segment Phase 3
++                                // (dense or sparse) and prior chunk merge are done on every rank.
++                                try rk.ev_kv2.record(rk.stream);
 +                            }
 +                        }
 +
@@ -5165,18 +5186,19 @@ index 00000000..839b42a6
 +                                try s.ranks[idx_d].ctx.makeCurrent();
 +                                try s.p2pWaitAllPeers(idx_d);
 +                            }
-+                        } else if (sub_rows >= 16 and ak0.qsa_merge_topk_pack != null and ak0.qsa_unpack_blocks != null) {
++                        } else if (use_pack_gather) {
 +                            // Eager prefill: Gather-to-R0 (12 MiB) -> Merge+Pack on R0 -> Packed Broadcast (3-6 MiB) = -63% to -69% PCIe traffic!
 +                            const use_u16 = (st.base_pos + r_off + sub_rows) <= 65535 * qsa_geom.ratio;
 +                            const pack_bytes = sub_rows * (qsa_geom.top + 4) * (if (use_u16) @as(usize, 2) else @as(usize, 4));
 +                            const r0_gather = s.ranks[0].qsa_work + work_offs[13];
 +                            const r0_pack = r0_gather + gather_bytes;
 +
-+                            // Peers 1..world-1 push their local top-K pairs ONLY to rank 0.
++                            // Peers 1..world-1 wait for Rank 0 Phase 2a (and any prior segment Phase 3),
++                            // then push their local top-K pairs ONLY to rank 0.
 +                            for (1..s.world) |r| {
 +                                const rk = &s.ranks[r];
 +                                try rk.ctx.makeCurrent();
-+                                if (has_prev_round) try rk.stream.wait(s.ranks[0].ev_kv2);
++                                try rk.stream.wait(s.ranks[0].ev_kv2);
 +                                const my_pairs = rk.qsa_work + work_offs[13] + r * msg_bytes;
 +                                try copyDtoD(driver, r0_gather + r * msg_bytes, my_pairs, msg_bytes, rk.stream);
 +                                try rk.ev_kv.record(rk.stream);
@@ -5189,7 +5211,6 @@ index 00000000..839b42a6
 +                                try r0.ctx.makeCurrent();
 +                                for (1..s.world) |peer| {
 +                                    try r0.stream.wait(s.ranks[peer].ev_kv);
-+                                    if (has_prev_round) try r0.stream.wait(s.ranks[peer].ev_kv2);
 +                                }
 +                                try ak_r0.encodeTpMergeTopkPack(
 +                                    r0.stream,
@@ -5206,10 +5227,10 @@ index 00000000..839b42a6
 +                                    r0_pack,
 +                                );
 +                                try r0.ev_kv.record(r0.stream);
-+                                if (has_next_round) try r0.ev_kv2.record(r0.stream);
 +                            }
 +
 +                            // Peers 1..world-1 pull compact packed block IDs (1-2 MiB) and unpack locally.
++                            const need_r0_pack_wait = has_more_chunks or has_next_seg;
 +                            idx_d = s.world;
 +                            while (idx_d > 1) {
 +                                idx_d -= 1;
@@ -5220,7 +5241,7 @@ index 00000000..839b42a6
 +                                try rk.stream.wait(s.ranks[0].ev_kv);
 +                                const my_pack = rk.qsa_work + work_offs[13];
 +                                try copyDtoD(driver, my_pack, r0_pack, pack_bytes, rk.stream);
-+                                if (has_next_round) try rk.ev_kv2.record(rk.stream);
++                                if (need_r0_pack_wait) try rk.ev_kv2.record(rk.stream);
 +                                try ak.encodeTpUnpackBlocks(
 +                                    rk.stream,
 +                                    qsa_geom,
@@ -5235,6 +5256,14 @@ index 00000000..839b42a6
 +                                );
 +                            }
 +                            try s.ranks[0].ctx.makeCurrent();
++                            if (!has_more_chunks and has_next_seg) {
++                                // Ensure Rank 0 does not start the next segment and overwrite r0_pack
++                                // while peers are still pulling r0_pack from this segment.
++                                for (1..s.world) |peer| {
++                                    try s.ranks[0].stream.wait(s.ranks[peer].ev_kv2);
++                                }
++                            }
++                            prev_used_pack = true;
 +                            r_off += sub_rows;
 +                            continue;
 +                        } else {
@@ -5244,10 +5273,8 @@ index 00000000..839b42a6
 +                                const r = idx_d;
 +                                const rk = &s.ranks[r];
 +                                try rk.ctx.makeCurrent();
-+                                if (has_prev_round) {
-+                                    for (0..s.world) |peer| {
-+                                        if (peer != r) try rk.stream.wait(s.ranks[peer].ev_kv2);
-+                                    }
++                                for (0..s.world) |peer| {
++                                    if (peer != r) try rk.stream.wait(s.ranks[peer].ev_kv2);
 +                                }
 +                                const my_pairs = rk.qsa_work + work_offs[13] + r * msg_bytes;
 +                                for (0..s.world) |peer| {
@@ -5289,11 +5316,9 @@ index 00000000..839b42a6
 +                                rk.qsa_work + work_offs[15] + r_off * 4,
 +                                rk.qsa_work + work_offs[16] + r_off * 4,
 +                            );
-+                            if (!s.in_graph_capture and has_next_round) {
-+                                try rk.ev_kv2.record(rk.stream);
-+                            }
 +                        }
 +
++                        prev_used_pack = false;
 +                        r_off += sub_rows;
 +                    }
 +                }

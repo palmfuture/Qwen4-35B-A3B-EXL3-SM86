@@ -44,7 +44,7 @@ index 102a29c1..73beeaf0 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
-index 8c98d7bb..c3dcea79 100644
+index 8c98d7bb..dd93a060 100644
 --- a/zig/src/families/qwen4/cuda_draw.zig
 +++ b/zig/src/families/qwen4/cuda_draw.zig
 @@ -4,12 +4,17 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
@@ -184,34 +184,38 @@ index 8c98d7bb..c3dcea79 100644
              for (positions, 0..) |p, i| {
                  if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                  pos[i] = @intCast(p - 1);
-@@ -78,11 +164,22 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -78,11 +164,25 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
              if (C.sample.ruleFor(sampling)) |rule| {
 -                const rules: [128]C.sample.Rule = @splat(rule);
 -                try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
-                 const off = d.rows * @sizeOf(C.sample.Rule);
+-                const off = d.rows * @sizeOf(C.sample.Rule);
 -                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
 -                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
++                const raw_row = offset / 4;
++                const row_off = if (raw_row + n <= d.rows) raw_row else 0;
++                const rule_off = row_off * @sizeOf(C.sample.Rule);
++                const pos_off = d.rows * @sizeOf(C.sample.Rule) + row_off * 4;
 +                if (d.h_rules != null and d.h_pos != null) {
-+                    const hr = d.h_rules.?;
-+                    const hp = d.h_pos.?;
++                    const hr = d.h_rules.? + row_off;
++                    const hp = d.h_pos.? + row_off;
 +                    for (0..n) |i| {
 +                        hr[i] = rule;
 +                        hp[i] = pos[i];
 +                    }
-+                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.meta.ptr, @ptrCast(hr), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_rules");
-+                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(off), @ptrCast(hp), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_pos");
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(rule_off), @ptrCast(hr), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_rules");
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(pos_off), @ptrCast(hp), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_pos");
 +                } else {
 +                    const rules: [1024]C.sample.Rule = @splat(rule);
-+                    try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
-+                    try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
++                    try d.backend.write(d.meta, rule_off, std.mem.sliceAsBytes(rules[0..n]));
++                    try d.backend.write(d.meta, pos_off, std.mem.sliceAsBytes(pos[0..n]));
 +                }
-+                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
++                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, try d.meta.at(rule_off), try d.meta.at(pos_off), output, n, if (d.slice_scratch) |s| s.ptr else null);
              } else {
                  var args: C.Args = .{};
                  args.add(ptr);
-@@ -94,6 +191,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -94,6 +194,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
          }
