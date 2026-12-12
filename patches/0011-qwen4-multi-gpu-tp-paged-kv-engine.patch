@@ -1,9 +1,18 @@
+# Qwen4 TP4/TP2+EP multi-GPU engine with Unified P2P idx pool & Distributed Local QSA
+#
+# Modified by palmfuture, 2026
+# License: Original additions/modifications under Apache-2.0 (see LICENSE);
+#          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
+# Base: ashhart/TensorFold @ d0a52a25
+# Scope: Implements Qwen4 TP4/TP2+EP multi-GPU engine, Shared Paged NVFP4 KV & Prefix Cache, Unified P2P idx pool (+38.2% KV), Distributed Local QSA scoring with Gather-to-R0 packed broadcast, 64K graph bucket step, and eager batched QSA.
+# Files (2): zig/src/families/qwen4/cuda_tp.zig, zig/src/families/qwen4/engine.zig
+
 diff --git a/zig/src/families/qwen4/cuda_tp.zig b/zig/src/families/qwen4/cuda_tp.zig
 new file mode 100644
-index 00000000..8d5e0b34
+index 00000000..783d0c40
 --- /dev/null
 +++ b/zig/src/families/qwen4/cuda_tp.zig
-@@ -0,0 +1,5595 @@
+@@ -0,0 +1,6167 @@
 +//! Real TP2 / TP4 sharding for Qwen4-35B-A3B EXL3 on CUDA (GDN, QSA, Shared Expert, HyperConnection).
 +const std = @import("std");
 +const cfg = @import("config.zig");
@@ -234,6 +243,7 @@ index 00000000..8d5e0b34
 +            stream: C.Stream,
 +            ev_done: ?C.Event = null,
 +            ev_kv: C.Event,
++            ev_kv2: C.Event,
 +            owns_mods: bool = false,
 +            proj_mod: ?C.Module = null,
 +            hc_mod: ?C.Module = null,
@@ -394,9 +404,13 @@ index 00000000..8d5e0b34
 +            max_pages: usize = 0,
 +            mapped_pages: usize = 0,
 +            kv_pt: [max_world]?C.DeviceBuffer = @splat(null),
-+            idx_pt: ?C.DeviceBuffer = null,
++            idx_pt: [max_world]?C.DeviceBuffer = @splat(null),
++            idx_local_dev: [max_world]?C.DeviceBuffer = @splat(null),
++            idx_local_cnt_off: usize = 0,
 +            h_kv_pt: ?[*]u32 = null,
 +            h_idx_pt: ?[*]u32 = null,
++            h_idx_local: [max_world]?[*]i32 = @splat(null),
++            idx_local_count: [max_world]usize = @splat(0),
 +            kv_lease: core.kv_pool.Lease = .{},
 +            idx_lease: core.kv_pool.Lease = .{},
 +            rope3_dev: [max_world]?C.DeviceBuffer = @splat(null),
@@ -559,17 +573,24 @@ index 00000000..8d5e0b34
 +        idx_arenas: [max_world]?C.DeviceBuffer = @splat(null),
 +        kv_pool: ?core.kv_pool.Pool = null,
 +        idx_pools: [max_world]?core.kv_pool.Pool = @splat(null),
++        unified_idx: bool = false,
++        dist_qsa: bool = false,
++        idx_rank_shift: u5 = 0,
++        idx_pages_per_gpu: usize = 0,
++        qsa_sc_cap: usize = 0,
 +        paged_ready: bool = false,
 +        graph_enabled: bool = true,
 +        graph_split_layers: usize = 8,
++        graph_bkt_step: usize = 65536,
++        batch_qsa_eager: bool = true,
 +        in_graph_capture: bool = false,
 +        cap_sub_execs: [max_subgraphs][max_world]C.abi.GraphExec = @splat(@splat(null)),
 +        cap_sub_count: u8 = 0,
 +        graph_hits: u64 = 0,
 +        graph_captures: u64 = 0,
 +        graph_tick: u64 = 0,
-+        graphs: [96]GraphEntry = @splat(.{}),
-+        seen_graph_keys: [32]GraphKey = undefined,
++        graphs: [256]GraphEntry = @splat(.{}),
++        seen_graph_keys: [64]GraphKey = undefined,
 +        seen_graph_pos: usize = 0,
 +        seen_graph_len: usize = 0,
 +        d_pos0: C.DeviceBuffer = undefined,
@@ -1043,9 +1064,10 @@ index 00000000..8d5e0b34
 +                .eps = c.eps,
 +                .gate = false,
 +            });
++            const qsa_sc_cap = @min(qsa_max_sz.bytes[13], sc_cap_bytes);
 +            var qsa_work_bytes: usize = 0;
 +            for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |bi| {
-+                const raw_b = if (bi == 13) @min(qsa_max_sz.bytes[bi], sc_cap_bytes) else qsa_max_sz.bytes[bi];
++                const raw_b = if (bi == 13) qsa_sc_cap else qsa_max_sz.bytes[bi];
 +                qsa_work_bytes += align256(raw_b);
 +            }
 +
@@ -1141,6 +1163,23 @@ index 00000000..8d5e0b34
 +                        if (std.fmt.parseInt(usize, t, 10)) |v| break :blk_gs v else |_| {}
 +                    }
 +                    break :blk_gs 8;
++                },
++                .graph_bkt_step = blk_gb: {
++                    const proc = @import("sys").environment.Process{};
++                    if (proc.get("TF_QWEN4_GRAPH_BKT_STEP")) |raw| {
++                        const t = std.mem.trim(u8, raw, " \t\r\n");
++                        if (std.fmt.parseInt(usize, t, 10)) |v| {
++                            if (v >= 16384 and v <= 262144 and (v % 16384) == 0) break :blk_gb v;
++                        } else |_| {}
++                    }
++                    break :blk_gb 65536;
++                },
++                .batch_qsa_eager = blk_bqe: {
++                    const proc = @import("sys").environment.Process{};
++                    if (proc.get("TF_QWEN4_BATCH_QSA_EAGER")) |raw| {
++                        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_bqe false;
++                    }
++                    break :blk_bqe true;
 +                },
 +                .tp_hc_decode = tp_hc_flag,
 +                .repl_prefill_enabled = blk_rp: {
@@ -1250,6 +1289,7 @@ index 00000000..8d5e0b34
 +                }
 +                break :blk_cb true;
 +            };
++            self.qsa_sc_cap = qsa_sc_cap;
 +            self.nccl_enabled = nccl_enabled;
 +            self.w8_cublas_enabled = w8_cublas_enabled;
 +            self.nccl_lib = null;
@@ -1307,6 +1347,7 @@ index 00000000..8d5e0b34
 +
 +                try r_ctx.makeCurrent();
 +                const ev_kv = try C.Event.init(driver, false);
++                const ev_kv2 = try C.Event.init(driver, false);
 +                var lt_h: C.cublaslt.Handle = null;
 +                var lt_ws: ?C.DeviceBuffer = null;
 +                var w8_bf16: ?C.DeviceBuffer = null;
@@ -1363,6 +1404,7 @@ index 00000000..8d5e0b34
 +                    .stream = r_stream,
 +                    .ev_done = r_ev_done,
 +                    .ev_kv = ev_kv,
++                    .ev_kv2 = ev_kv2,
 +                    .owns_mods = (r > 0),
 +                    .proj_mod = pm,
 +                    .hc_mod = hm,
@@ -1803,7 +1845,7 @@ index 00000000..8d5e0b34
 +            }
 +            for (s.slots.items) |*slot| {
 +                if (s.kv_pool) |*kp| kp.finish(&slot.kv_lease);
-+                if (s.idx_pools[slot.idx_rank]) |*ip| ip.finish(&slot.idx_lease);
++                if (s.idxPoolForOpt(slot.idx_rank)) |ip| ip.finish(&slot.idx_lease);
 +                for (0..s.world) |r| {
 +                    if (slot.gdn_bufs[r]) |*b| {
 +                        s.ranks[r].ctx.makeCurrent() catch {};
@@ -1821,14 +1863,19 @@ index 00000000..8d5e0b34
 +                        s.ranks[r].ctx.makeCurrent() catch {};
 +                        b.free();
 +                    }
++                    if (slot.idx_pt[r]) |*b| {
++                        s.ranks[r].ctx.makeCurrent() catch {};
++                        b.free();
++                    }
++                    if (slot.idx_local_dev[r]) |*b| {
++                        s.ranks[r].ctx.makeCurrent() catch {};
++                        b.free();
++                    }
++                    if (slot.h_idx_local[r]) |hp| _ = p0.d.api.cuMemFreeHost(@ptrCast(hp));
 +                    if (slot.rope3_dev[r]) |*b| {
 +                        s.ranks[r].ctx.makeCurrent() catch {};
 +                        b.free();
 +                    }
-+                }
-+                if (slot.idx_pt) |*b| {
-+                    s.ranks[slot.idx_rank].ctx.makeCurrent() catch {};
-+                    b.free();
 +                }
 +                if (slot.h_kv_pt) |hp| _ = p0.d.api.cuMemFreeHost(@ptrCast(hp));
 +                if (slot.h_idx_pt) |hp| _ = p0.d.api.cuMemFreeHost(@ptrCast(hp));
@@ -1880,6 +1927,7 @@ index 00000000..8d5e0b34
 +                    }
 +                }
 +                s.ranks[r].ev_kv.deinit();
++                s.ranks[r].ev_kv2.deinit();
 +                if (s.ranks[r].repl_sc_buf) |*b| b.free();
 +                if (s.ranks[r].repl_w_slab) |*b| b.free();
 +                if (s.ranks[r].hc_k) |*k| k.module.unload();
@@ -1950,12 +1998,16 @@ index 00000000..8d5e0b34
 +                    if (st.gdn_replay_proj[rr]) |*b| { s.ranks[rr].ctx.makeCurrent() catch {}; b.free(); }
 +                    if (st.kv_local[rr]) |*b| { s.ranks[rr].ctx.makeCurrent() catch {}; b.free(); }
 +                    if (st.kv_pt[rr]) |*b| { s.ranks[rr].ctx.makeCurrent() catch {}; b.free(); }
++                    if (st.idx_pt[rr]) |*b| { s.ranks[rr].ctx.makeCurrent() catch {}; b.free(); }
++                    if (st.idx_local_dev[rr]) |*b| { s.ranks[rr].ctx.makeCurrent() catch {}; b.free(); }
++                    if (st.h_idx_local[rr]) |hp| _ = driver.api.cuMemFreeHost(@ptrCast(hp));
 +                }
-+                if (st.idx_pt) |*b| { s.ranks[idx_rank].ctx.makeCurrent() catch {}; b.free(); }
 +                if (st.h_kv_pt) |hp| _ = driver.api.cuMemFreeHost(@ptrCast(hp));
 +                if (st.h_idx_pt) |hp| _ = driver.api.cuMemFreeHost(@ptrCast(hp));
 +                p0.makeCurrent() catch {};
 +            }
++            const lp_bytes = align256(@max(@as(usize, 1), max_pages) * 8);
++            st.idx_local_cnt_off = lp_bytes;
 +            for (0..s.world) |r| {
 +                try s.ranks[r].ctx.makeCurrent();
 +                st.gdn_bufs[r] = try C.DeviceBuffer.alloc(driver, gdn_total);
@@ -1964,10 +2016,10 @@ index 00000000..8d5e0b34
 +                    const pt_bytes = align256(max_pages * 4);
 +                    st.kv_pt[r] = try C.DeviceBuffer.alloc(driver, pt_bytes);
 +                    try driver.check(driver.api.cuMemsetD8_v2(st.kv_pt[r].?.ptr, 0, pt_bytes), "cuMemsetD8_kv_pt");
-+                    if (r == idx_rank) {
-+                        st.idx_pt = try C.DeviceBuffer.alloc(driver, pt_bytes);
-+                        try driver.check(driver.api.cuMemsetD8_v2(st.idx_pt.?.ptr, 0, pt_bytes), "cuMemsetD8_idx_pt");
-+                    }
++                    st.idx_pt[r] = try C.DeviceBuffer.alloc(driver, pt_bytes);
++                    try driver.check(driver.api.cuMemsetD8_v2(st.idx_pt[r].?.ptr, 0, pt_bytes), "cuMemsetD8_idx_pt");
++                    st.idx_local_dev[r] = try C.DeviceBuffer.alloc(driver, lp_bytes + 256);
++                    try driver.check(driver.api.cuMemsetD8_v2(st.idx_local_dev[r].?.ptr, 0, lp_bytes + 256), "cuMemsetD8_idx_local");
 +                } else if (s.local_kv) {
 +                    const kb = if (r == idx_rank) kv0_layout.kv_bytes else kv1_layout.kv_bytes;
 +                    st.kv_local[r] = try C.DeviceBuffer.alloc(driver, kb);
@@ -1982,6 +2034,11 @@ index 00000000..8d5e0b34
 +                var hi_raw: ?*anyopaque = null;
 +                try driver.check(driver.api.cuMemHostAlloc(&hi_raw, pt_bytes, C.abi.host_alloc_portable), "cuMemHostAlloc_idx_pt");
 +                st.h_idx_pt = @ptrCast(@alignCast(hi_raw.?));
++                for (0..s.world) |r| {
++                    var hl_raw: ?*anyopaque = null;
++                    try driver.check(driver.api.cuMemHostAlloc(&hl_raw, lp_bytes, C.abi.host_alloc_portable), "cuMemHostAlloc_idx_local");
++                    st.h_idx_local[r] = @ptrCast(@alignCast(hl_raw.?));
++                }
 +            } else if (!s.local_kv) {
 +                try s.ranks[kv0_rank].ctx.makeCurrent();
 +                st.kv0_buf = try C.DeviceBuffer.alloc(driver, kv0_layout.kv_bytes);
@@ -2046,29 +2103,69 @@ index 00000000..8d5e0b34
 +            const max_idx_per_gpu = ((streams + s.world - 1) / s.world) * one_ctx_pages;
 +            const max_kv_total = streams * one_ctx_pages;
 +
-+            const idx_pages: usize = blk_ip: {
-+                if (avail >= max_idx_per_gpu * s.idx_page_bytes + max_kv_total * s.kv_page_bytes) {
-+                    break :blk_ip max_idx_per_gpu;
++            const want_unified = blk_ui: {
++                if (s.world != 2 and s.world != 4) break :blk_ui false;
++                if (proc.get("TF_QWEN4_UNIFIED_IDX")) |raw| {
++                    if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_ui false;
 +                }
-+                const idx_want = @min(max_idx_per_gpu, one_ctx_pages + 128);
-+                if (avail >= idx_want * s.idx_page_bytes + one_ctx_pages * s.kv_page_bytes) {
-+                    break :blk_ip idx_want;
-+                }
-+                break :blk_ip one_ctx_pages;
++                break :blk_ui true;
 +            };
-+            const rem = avail -| (idx_pages * s.idx_page_bytes);
-+            var kv_pages = @min(max_kv_total, rem / s.kv_page_bytes);
-+            if (env_kv_cap > 0) kv_pages = @min(kv_pages, env_kv_cap);
 +
-+            if (idx_pages < one_ctx_pages or kv_pages < one_ctx_pages) {
-+                std.log.err("qwen4-tp paged-kv DOES NOT FIT: min_free={d}MiB reserve={d}MiB avail={d}MiB one_ctx={d}p idx_pages={d}p kv_pages={d}p", .{
-+                    min_free >> 20, reserve_mib, avail >> 20, one_ctx_pages, idx_pages, kv_pages,
-+                });
-+                return error.Qwen4PathDoesNotFit;
++            var idx_pages_per_gpu: usize = 0;
++            var kv_pages: usize = 0;
++            if (want_unified) {
++                const denom = s.world * s.kv_page_bytes + s.idx_page_bytes;
++                kv_pages = @min(max_kv_total, (avail * s.world) / denom);
++                while (kv_pages > 0) {
++                    const ipg = (kv_pages + s.world - 1) / s.world;
++                    if (kv_pages * s.kv_page_bytes + ipg * s.idx_page_bytes <= avail) break;
++                    kv_pages -= 1;
++                }
++                if (env_kv_cap > 0) kv_pages = @min(kv_pages, env_kv_cap);
++                idx_pages_per_gpu = (kv_pages + s.world - 1) / s.world;
++                const total_idx = idx_pages_per_gpu * s.world;
++                if (total_idx < one_ctx_pages or kv_pages < one_ctx_pages) {
++                    std.log.err("qwen4-tp paged-kv(unified-idx) DOES NOT FIT: min_free={d}MiB reserve={d}MiB avail={d}MiB one_ctx={d}p idx_total={d}p kv_pages={d}p", .{
++                        min_free >> 20, reserve_mib, avail >> 20, one_ctx_pages, total_idx, kv_pages,
++                    });
++                    return error.Qwen4PathDoesNotFit;
++                }
++                s.unified_idx = true;
++                s.idx_rank_shift = if (s.world == 4) 2 else 1;
++                s.dist_qsa = blk_dq: {
++                    if (proc.get("TF_QWEN4_DIST_QSA")) |raw| {
++                        if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_dq false;
++                    }
++                    break :blk_dq true;
++                };
++            } else {
++                idx_pages_per_gpu = blk_ip: {
++                    if (avail >= max_idx_per_gpu * s.idx_page_bytes + max_kv_total * s.kv_page_bytes) {
++                        break :blk_ip max_idx_per_gpu;
++                    }
++                    const idx_want = @min(max_idx_per_gpu, one_ctx_pages + 128);
++                    if (avail >= idx_want * s.idx_page_bytes + one_ctx_pages * s.kv_page_bytes) {
++                        break :blk_ip idx_want;
++                    }
++                    break :blk_ip one_ctx_pages;
++                };
++                const rem = avail -| (idx_pages_per_gpu * s.idx_page_bytes);
++                kv_pages = @min(max_kv_total, rem / s.kv_page_bytes);
++                if (env_kv_cap > 0) kv_pages = @min(kv_pages, env_kv_cap);
++                if (idx_pages_per_gpu < one_ctx_pages or kv_pages < one_ctx_pages) {
++                    std.log.err("qwen4-tp paged-kv DOES NOT FIT: min_free={d}MiB reserve={d}MiB avail={d}MiB one_ctx={d}p idx_pages={d}p kv_pages={d}p", .{
++                        min_free >> 20, reserve_mib, avail >> 20, one_ctx_pages, idx_pages_per_gpu, kv_pages,
++                    });
++                    return error.Qwen4PathDoesNotFit;
++                }
++                s.unified_idx = false;
++                s.dist_qsa = false;
++                s.idx_rank_shift = 0;
 +            }
++            s.idx_pages_per_gpu = idx_pages_per_gpu;
 +
 +            const kv_arena_bytes = align256(kv_pages * s.kv_page_bytes);
-+            const idx_arena_bytes = align256(idx_pages * s.idx_page_bytes);
++            const idx_arena_bytes = align256(idx_pages_per_gpu * s.idx_page_bytes);
 +            for (0..s.world) |r| {
 +                const rk = &s.ranks[r];
 +                try rk.ctx.makeCurrent();
@@ -2076,7 +2173,12 @@ index 00000000..8d5e0b34
 +                try driver.check(driver.api.cuMemsetD8Async(s.kv_arenas[r].?.ptr, 0, kv_arena_bytes, rk.stream.handle), "cuMemsetD8Async_kv_arena");
 +                s.idx_arenas[r] = try C.DeviceBuffer.alloc(driver, idx_arena_bytes);
 +                try driver.check(driver.api.cuMemsetD8Async(s.idx_arenas[r].?.ptr, 0, idx_arena_bytes, rk.stream.handle), "cuMemsetD8Async_idx_arena");
-+                s.idx_pools[r] = try core.kv_pool.Pool.init(s.a, idx_pages, s.idx_page_bytes);
++                if (!s.unified_idx) {
++                    s.idx_pools[r] = try core.kv_pool.Pool.init(s.a, idx_pages_per_gpu, s.idx_page_bytes);
++                }
++            }
++            if (s.unified_idx) {
++                s.idx_pools[0] = try core.kv_pool.Pool.init(s.a, idx_pages_per_gpu * s.world, s.idx_page_bytes);
 +            }
 +            for (0..s.world) |r| {
 +                try s.ranks[r].ctx.makeCurrent();
@@ -2085,8 +2187,8 @@ index 00000000..8d5e0b34
 +            try p0.makeCurrent();
 +            s.kv_pool = try core.kv_pool.Pool.init(s.a, kv_pages, s.kv_page_bytes);
 +            s.paged_ready = true;
-+            std.log.info("qwen4-tp paged-kv ACTIVE: ptok={d} kv_pages={d} ({d} tok, {d}MiB/gpu) idx_pages={d}/gpu ({d} tok/gpu, {d}MiB/gpu) min_free={d}MiB reserve={d}MiB", .{
-+                ptok, kv_pages, kv_pages * ptok, kv_arena_bytes >> 20, idx_pages, idx_pages * ptok, idx_arena_bytes >> 20, min_free >> 20, reserve_mib,
++            std.log.info("qwen4-tp paged-kv ACTIVE: ptok={d} kv_pages={d} ({d} tok, {d}MiB/gpu) idx_pages={d}/gpu (unified={} dist_qsa={} total={d} tok, {d}MiB/gpu) min_free={d}MiB reserve={d}MiB", .{
++                ptok, kv_pages, kv_pages * ptok, kv_arena_bytes >> 20, idx_pages_per_gpu, s.unified_idx, s.dist_qsa, (if (s.unified_idx) idx_pages_per_gpu * s.world else idx_pages_per_gpu) * ptok, idx_arena_bytes >> 20, min_free >> 20, reserve_mib,
 +            });
 +        }
 +
@@ -2113,6 +2215,45 @@ index 00000000..8d5e0b34
 +            ple_host: ?[]u8 = null,
 +            last_logits: ?[]u8 = null,
 +        };
++
++        fn idxPoolSlot(s: *const Self, rank: usize) usize {
++            return if (s.unified_idx) 0 else rank;
++        }
++
++        fn idxPoolForOpt(s: *Self, rank: usize) ?*core.kv_pool.Pool {
++            const slot = s.idxPoolSlot(rank);
++            if (slot >= s.world) return null;
++            if (s.idx_pools[slot]) |*p| return p;
++            return null;
++        }
++
++        fn idxPageOwner(s: *const Self, encoded_id: u32, fallback_rank: usize) struct { rank: usize, local_id: u32 } {
++            if (!s.unified_idx) return .{ .rank = fallback_rank, .local_id = encoded_id };
++            const mask: u32 = @intCast(s.world - 1);
++            return .{ .rank = @intCast(encoded_id & mask), .local_id = encoded_id >> s.idx_rank_shift };
++        }
++
++        fn makeIdxPg(s: *const Self, layer: usize, pt_ptr: u64, owner_rank_opt: ?usize) Attention.IdxPg {
++            const rs_base: c_int = if (s.unified_idx) @intCast(s.idx_rank_shift) else 0;
++            const rs_packed: c_int = if (s.unified_idx and owner_rank_opt != null)
++                (rs_base | ((@as(c_int, @intCast(owner_rank_opt.?)) + 1) << 4))
++            else
++                rs_base;
++            var out: Attention.IdxPg = .{
++                .pt = pt_ptr,
++                .ps = @intCast(s.idx_page_bytes / 2),
++                .ptok = @intCast(s.kv_page_tokens),
++                .rank_shift = rs_packed,
++                .pooled_off = @intCast(s.idx_ikc_bytes / 2),
++            };
++            if (s.unified_idx) {
++                const qi = s.qsa_layer_idx[layer];
++                for (0..s.world) |r| {
++                    out.bases[r] = s.idx_arenas[r].?.ptr + qi * s.idx_layer_bytes;
++                }
++            }
++            return out;
++        }
 +
 +        pub fn idxPoolPtr(s: *Self, rank: usize) ?*core.kv_pool.Pool {
 +            if (rank >= s.world) return null;
@@ -2151,7 +2292,7 @@ index 00000000..8d5e0b34
 +            if (poolCapacityAfterReclaim(kvp) < need) return false;
 +            for (s.slots.items, 0..) |slot_st, i| {
 +                if ((free_mask & (@as(u128, 1) << @intCast(i))) == 0) continue;
-+                if (poolCapacityAfterReclaim(&(s.idx_pools[slot_st.idx_rank].?)) >= need) return true;
++                if (poolCapacityAfterReclaim(&(s.idx_pools[s.idxPoolSlot(slot_st.idx_rank)].?)) >= need) return true;
 +            }
 +            return false;
 +        }
@@ -2181,10 +2322,10 @@ index 00000000..8d5e0b34
 +            for (s.slots.items, 0..) |slot_st, i| {
 +                if ((free_mask & (@as(u128, 1) << @intCast(i))) == 0) continue;
 +                if (ncands >= cands.len) break;
-+                const ip = &(s.idx_pools[slot_st.idx_rank].?);
++                const ip = &(s.idx_pools[s.idxPoolSlot(slot_st.idx_rank)].?);
 +                cands[ncands] = .{
 +                    .slot_idx = i,
-+                    .is_pref = (shared_full_pages > 0 and pref_idx_rank != null and slot_st.idx_rank == pref_idx_rank.?),
++                    .is_pref = (shared_full_pages > 0 and (s.unified_idx or (pref_idx_rank != null and slot_st.idx_rank == pref_idx_rank.?))),
 +                    .avail_now = ip.available(),
 +                    .avail_reclaim = poolCapacityAfterReclaim(ip),
 +                };
@@ -2193,9 +2334,9 @@ index 00000000..8d5e0b34
 +            const sid = selectPagedSlot(cands[0..ncands], need, shared_need) orelse return error.Qwen4NoStreamSlot;
 +            const st = &s.slots.items[sid];
 +            const kv_need = if (shared_full_pages > 0) shared_need else need;
-+            const idx_need = if (pref_idx_rank != null and st.idx_rank == pref_idx_rank.? and shared_full_pages > 0) shared_need else need;
++            const idx_need = if ((s.unified_idx or (pref_idx_rank != null and st.idx_rank == pref_idx_rank.?)) and shared_full_pages > 0) shared_need else need;
 +            const kvp = &(s.kv_pool.?);
-+            const idxp = &(s.idx_pools[st.idx_rank].?);
++            const idxp = &(s.idx_pools[s.idxPoolSlot(st.idx_rank)].?);
 +            // Pre-flight both pools before promising so an impossible reservation never triggers side-effect evictions.
 +            if (poolCapacityAfterReclaim(kvp) < kv_need or poolCapacityAfterReclaim(idxp) < idx_need) {
 +                return error.LaneMemory;
@@ -2204,6 +2345,7 @@ index 00000000..8d5e0b34
 +            errdefer kvp.finish(&st.kv_lease);
 +            try idxp.promise(&st.idx_lease, idx_need);
 +            st.mapped_pages = 0;
++            st.idx_local_count = @splat(0);
 +            return sid;
 +        }
 +
@@ -2277,11 +2419,12 @@ index 00000000..8d5e0b34
 +                    snap.tail_kv[r] = kb;
 +                    const kv_src = s.kv_arenas[r].?.ptr + @as(u64, tail_kv_id) * s.kv_page_bytes;
 +                    try driver.check(driver.api.cuMemcpyDtoHAsync_v2(@ptrCast(kb.ptr), kv_src, s.kv_page_bytes, rk.stream.handle), "cuMemcpyDtoHAsync_snap_tail_kv");
-+                    if (r == st.idx_rank) {
-+                        const tail_idx_id = st.h_idx_pt.?[full_pages];
++                    const tail_idx_id = st.h_idx_pt.?[full_pages];
++                    const tail_owner = s.idxPageOwner(tail_idx_id, st.idx_rank);
++                    if (r == tail_owner.rank) {
 +                        const ib = try s.a.alloc(u8, s.idx_page_bytes);
 +                        snap.tail_idx = ib;
-+                        const idx_src = s.idx_arenas[r].?.ptr + @as(u64, tail_idx_id) * s.idx_page_bytes;
++                        const idx_src = s.idx_arenas[r].?.ptr + @as(u64, tail_owner.local_id) * s.idx_page_bytes;
 +                        try driver.check(driver.api.cuMemcpyDtoHAsync_v2(@ptrCast(ib.ptr), idx_src, s.idx_page_bytes, rk.stream.handle), "cuMemcpyDtoHAsync_snap_tail_idx");
 +                    }
 +                }
@@ -2307,7 +2450,7 @@ index 00000000..8d5e0b34
 +
 +            // Retain full pages only after every copy & sync succeeded.
 +            const kvp = &(s.kv_pool.?);
-+            const idxp = &(s.idx_pools[st.idx_rank].?);
++            const idxp = &(s.idx_pools[s.idxPoolSlot(st.idx_rank)].?);
 +            for (snap.kv_ids) |id| kvp.retain(id);
 +            for (snap.idx_ids) |id| idxp.retain(id);
 +            return snap;
@@ -2331,8 +2474,8 @@ index 00000000..8d5e0b34
 +            if (total_pages > st.max_pages) return error.Qwen4Context;
 +
 +            const kvp = &(s.kv_pool.?);
-+            const idxp = &(s.idx_pools[st.idx_rank].?);
-+            const same_rank = (st.idx_rank == snap.idx_rank);
++            const idxp = &(s.idx_pools[s.idxPoolSlot(st.idx_rank)].?);
++            const same_rank = s.unified_idx or (st.idx_rank == snap.idx_rank);
 +
 +            // Ensure promises cover fresh pages needed (tail + cross-rank idx copy if needed).
 +            if (has_tail > st.kv_lease.promised) try kvp.promise(&st.kv_lease, has_tail - st.kv_lease.promised);
@@ -2346,6 +2489,7 @@ index 00000000..8d5e0b34
 +                if (adopted_kv or st.kv_lease.ids.items.len > 0) kvp.trim(&st.kv_lease, 0);
 +                if (st.idx_lease.ids.items.len > 0) idxp.trim(&st.idx_lease, 0);
 +                st.mapped_pages = 0;
++                st.idx_local_count = @splat(0);
 +            }
 +
 +            if (full_pages > 0) {
@@ -2370,6 +2514,17 @@ index 00000000..8d5e0b34
 +                h_idx[full_pages] = try idxp.take(&st.idx_lease);
 +            }
 +
++            st.idx_local_count = @splat(0);
++            if (s.unified_idx and total_pages > 0) {
++                for (0..total_pages) |k| {
++                    const owner = s.idxPageOwner(h_idx[k], st.idx_rank);
++                    const c = st.idx_local_count[owner.rank];
++                    st.h_idx_local[owner.rank].?[c * 2] = @intCast(k);
++                    st.h_idx_local[owner.rank].?[c * 2 + 1] = @intCast(owner.local_id);
++                    st.idx_local_count[owner.rank] = c + 1;
++                }
++            }
++
 +            const p0 = s.ranks[0].ctx;
 +            const driver = p0.d;
 +            for (0..s.world) |r| {
@@ -2377,8 +2532,17 @@ index 00000000..8d5e0b34
 +                try rk.ctx.makeCurrent();
 +                if (total_pages > 0) {
 +                    try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.kv_pt[r].?.ptr, @ptrCast(h_kv), total_pages * 4, rk.stream.handle), "cuMemcpyHtoDAsync_restore_kv_pt");
++                    if (s.unified_idx or r == st.idx_rank) {
++                        try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.idx_pt[r].?.ptr, @ptrCast(h_idx), total_pages * 4, rk.stream.handle), "cuMemcpyHtoDAsync_restore_idx_pt");
++                    }
++                    if (s.unified_idx) {
++                        const lcnt = st.idx_local_count[r];
++                        if (lcnt > 0) {
++                            try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.idx_local_dev[r].?.ptr, @ptrCast(st.h_idx_local[r].?), lcnt * 8, rk.stream.handle), "cuMemcpyHtoDAsync_restore_idx_local");
++                        }
++                        try driver.check(driver.api.cuMemsetD32Async(st.idx_local_dev[r].?.ptr + st.idx_local_cnt_off, @intCast(lcnt), 1, rk.stream.handle), "cuMemsetD32Async_restore_idx_local_cnt");
++                    }
 +                    if (r == st.idx_rank) {
-+                        try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.idx_pt.?.ptr, @ptrCast(h_idx), total_pages * 4, rk.stream.handle), "cuMemcpyHtoDAsync_restore_idx_pt");
 +                        if (!same_rank and full_pages > 0) {
 +                            const src_arena = s.idx_arenas[snap.idx_rank].?.ptr;
 +                            const dst_arena = s.idx_arenas[r].?.ptr;
@@ -2393,8 +2557,9 @@ index 00000000..8d5e0b34
 +                if (has_tail != 0) {
 +                    const tail_kv_dst = s.kv_arenas[r].?.ptr + @as(u64, h_kv[full_pages]) * s.kv_page_bytes;
 +                    try driver.check(driver.api.cuMemcpyHtoDAsync_v2(tail_kv_dst, @ptrCast(snap.tail_kv[r].?.ptr), s.kv_page_bytes, rk.stream.handle), "cuMemcpyHtoDAsync_restore_tail_kv");
-+                    if (r == st.idx_rank) {
-+                        const tail_idx_dst = s.idx_arenas[r].?.ptr + @as(u64, h_idx[full_pages]) * s.idx_page_bytes;
++                    const tail_owner = s.idxPageOwner(h_idx[full_pages], st.idx_rank);
++                    if (r == tail_owner.rank) {
++                        const tail_idx_dst = s.idx_arenas[r].?.ptr + @as(u64, tail_owner.local_id) * s.idx_page_bytes;
 +                        try driver.check(driver.api.cuMemcpyHtoDAsync_v2(tail_idx_dst, @ptrCast(snap.tail_idx.?.ptr), s.idx_page_bytes, rk.stream.handle), "cuMemcpyHtoDAsync_restore_tail_idx");
 +                    }
 +                }
@@ -2475,7 +2640,7 @@ index 00000000..8d5e0b34
 +                for (snap.kv_ids) |id| kvp.release(id);
 +            }
 +            if (snap.idx_rank < s.world) {
-+                if (s.idx_pools[snap.idx_rank]) |*idxp| {
++                if (s.idxPoolForOpt(snap.idx_rank)) |idxp| {
 +                    for (snap.idx_ids) |id| idxp.release(id);
 +                }
 +            }
@@ -2501,7 +2666,7 @@ index 00000000..8d5e0b34
 +            const old = st.mapped_pages;
 +            const add = need_pages - old;
 +            const kvp = &(s.kv_pool.?);
-+            const idxp = &(s.idx_pools[st.idx_rank].?);
++            const idxp = &(s.idx_pools[s.idxPoolSlot(st.idx_rank)].?);
 +            if (st.kv_lease.promised < add) try kvp.promise(&st.kv_lease, add - st.kv_lease.promised);
 +            if (st.idx_lease.promised < add) try idxp.promise(&st.idx_lease, add - st.idx_lease.promised);
 +            errdefer {
@@ -2510,9 +2675,18 @@ index 00000000..8d5e0b34
 +            }
 +            const h_kv = st.h_kv_pt.?;
 +            const h_idx = st.h_idx_pt.?;
++            if (old == 0) st.idx_local_count = @splat(0);
++            const old_lcnt = st.idx_local_count;
 +            for (0..add) |k| {
 +                h_kv[old + k] = try kvp.take(&st.kv_lease);
 +                h_idx[old + k] = try idxp.take(&st.idx_lease);
++                if (s.unified_idx) {
++                    const owner = s.idxPageOwner(h_idx[old + k], st.idx_rank);
++                    const c = st.idx_local_count[owner.rank];
++                    st.h_idx_local[owner.rank].?[c * 2] = @intCast(old + k);
++                    st.h_idx_local[owner.rank].?[c * 2 + 1] = @intCast(owner.local_id);
++                    st.idx_local_count[owner.rank] = c + 1;
++                }
 +            }
 +            const p0 = s.ranks[0].ctx;
 +            const driver = p0.d;
@@ -2522,8 +2696,23 @@ index 00000000..8d5e0b34
 +                const rk = &s.ranks[r];
 +                try rk.ctx.makeCurrent();
 +                try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.kv_pt[r].?.ptr + byte_off, @ptrCast(h_kv + old), copy_bytes, rk.stream.handle), "cuMemcpyHtoDAsync_kv_pt");
-+                if (r == st.idx_rank) {
-+                    try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.idx_pt.?.ptr + byte_off, @ptrCast(h_idx + old), copy_bytes, rk.stream.handle), "cuMemcpyHtoDAsync_idx_pt");
++                if (s.unified_idx or r == st.idx_rank) {
++                    try driver.check(driver.api.cuMemcpyHtoDAsync_v2(st.idx_pt[r].?.ptr + byte_off, @ptrCast(h_idx + old), copy_bytes, rk.stream.handle), "cuMemcpyHtoDAsync_idx_pt");
++                }
++                if (s.unified_idx) {
++                    const new_c = st.idx_local_count[r];
++                    const old_c = old_lcnt[r];
++                    if (new_c > old_c) {
++                        try driver.check(driver.api.cuMemcpyHtoDAsync_v2(
++                            st.idx_local_dev[r].?.ptr + old_c * 8,
++                            @ptrCast(st.h_idx_local[r].? + old_c * 2),
++                            (new_c - old_c) * 8,
++                            rk.stream.handle,
++                        ), "cuMemcpyHtoDAsync_idx_local");
++                    }
++                    if (old == 0 or new_c > old_c) {
++                        try driver.check(driver.api.cuMemsetD32Async(st.idx_local_dev[r].?.ptr + st.idx_local_cnt_off, @intCast(new_c), 1, rk.stream.handle), "cuMemsetD32Async_idx_local_cnt");
++                    }
 +                }
 +            }
 +            try p0.makeCurrent();
@@ -2540,8 +2729,9 @@ index 00000000..8d5e0b34
 +            p0.makeCurrent() catch {};
 +            const st = &s.slots.items[slot_id];
 +            s.kv_pool.?.finish(&st.kv_lease);
-+            s.idx_pools[st.idx_rank].?.finish(&st.idx_lease);
++            s.idx_pools[s.idxPoolSlot(st.idx_rank)].?.finish(&st.idx_lease);
 +            st.mapped_pages = 0;
++            st.idx_local_count = @splat(0);
 +        }
 +
 +        pub fn resetSlot(ctx_ptr: *anyopaque, slot_id: usize) !void {
@@ -3792,6 +3982,17 @@ index 00000000..8d5e0b34
 +            try C.launch.launch(rk.p2p_signal_all_peers, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, rk.stream, &a);
 +        }
 +
++        fn p2pWaitAllPeers(s: *Self, self_rank: usize) !void {
++            const rk = &s.ranks[self_rank];
++            var wa: C.Args = .{};
++            wa.add(@as(c_int, @intCast(s.world)));
++            wa.add(@as(c_int, @intCast(self_rank)));
++            wa.add(rk.p2p_flags);
++            wa.add(rk.p2p_recv_seq);
++            wa.add(rk.p2p_err);
++            try C.launch.launch(rk.p2p_wait_all_peers, .{ .grid = .{ .x = 1 }, .block = .{ .x = 32 } }, rk.stream, &wa);
++        }
++
 +        pub fn p2pAllgatherPush(s: *Self, self_rank: usize, src_local: u64, rows: usize, buf_idx: u1) !void {
 +            if (s.useNcclPrefill(rows)) return;
 +            const rk = &s.ranks[self_rank];
@@ -4541,13 +4742,14 @@ index 00000000..8d5e0b34
 +                const segs = state_or_batch.segments();
 +                const limit = (qsa_geom.top * qsa_geom.ratio) + qsa_geom.ratio - 1;
 +                const can_batch_qsa = blk_bq: {
-+                    if (!s.in_graph_capture or segs.len < 2 or segs.len > 16 or !s.local_kv or qsa_geom.kv != 1) break :blk_bq false;
++                    if ((!s.in_graph_capture and (!s.batch_qsa_eager or s.h_pos0_ptr == null)) or segs.len < 2 or segs.len > 16 or !s.local_kv or qsa_geom.kv != 1) break :blk_bq false;
 +                    if (g.attention == null) break :blk_bq false;
 +                    const ak0: *const Attention = &(g.attention.?);
 +                    if (if (s.paged_ready) !ak0.supportsBatchPaged() else !ak0.supportsBatch()) break :blk_bq false;
 +                    for (segs) |seg| {
 +                        const st = seg.state;
-+                        if (st.tp_slot_idx == null) break :blk_bq false;
++                        const sid = st.tp_slot_idx orelse break :blk_bq false;
++                        if (st.base_pos < s.slots.items[sid].rope3_frame_end) break :blk_bq false;
 +                        const n = seg.tokens.len;
 +                        if (n == 0 or n > 8 or st.base_pos + n > limit) break :blk_bq false;
 +                    }
@@ -4572,6 +4774,16 @@ index 00000000..8d5e0b34
 +                    const pl_bytes = align256(rows * nch * nq_r * 4);
 +                    const need_bytes = q_bytes + iq_bytes + po_bytes + pm_bytes + pl_bytes;
 +                    if (need_bytes <= s.ranks[0].qsa_work_len) {
++                        if (!s.in_graph_capture) {
++                            const hp = s.h_pos0_ptr.?;
++                            for (segs, 0..) |seg, si| hp[si] = @intCast(seg.state.base_pos);
++                            for (0..s.world) |pr| {
++                                const prk = &s.ranks[pr];
++                                try prk.ctx.makeCurrent();
++                                try driver.check(driver.api.cuMemcpyHtoDAsync_v2(prk.pos0_arr, @ptrCast(hp), segs.len * 4, prk.stream.handle), "cuMemcpyHtoDAsync_bqsa_pos0");
++                            }
++                            try p0.makeCurrent();
++                        }
 +                        var b_idx: usize = s.world;
 +                        while (b_idx > 0) {
 +                            b_idx -= 1;
@@ -4602,13 +4814,19 @@ index 00000000..8d5e0b34
 +                                    .kv_ptok = @intCast(s.kv_page_tokens),
 +                                    .idx_ptok = @intCast(s.kv_page_tokens),
 +                                    .count = @intCast(segs.len),
++                                    .idx_rank_shift = if (s.unified_idx) @intCast(s.idx_rank_shift) else 0,
 +                                };
++                                if (s.unified_idx) {
++                                    for (0..s.world) |pr| {
++                                        meta.idx_bases[pr] = s.idx_arenas[pr].?.ptr + qi * s.idx_layer_bytes;
++                                    }
++                                }
 +                                var ro: usize = 0;
 +                                for (segs, 0..) |seg, si| {
 +                                    const slot_st = &s.slots.items[seg.state.tp_slot_idx.?];
 +                                    const is_idx = (r == slot_st.idx_rank);
 +                                    meta.kv_pt[si] = slot_st.kv_pt[r].?.ptr;
-+                                    meta.idx_pt[si] = if (is_idx) slot_st.idx_pt.?.ptr else 0;
++                                    meta.idx_pt[si] = if (is_idx) slot_st.idx_pt[r].?.ptr else 0;
 +                                    meta.row_off[si] = @intCast(ro);
 +                                    meta.seg_rows[si] = @intCast(seg.tokens.len);
 +                                    meta.write_ikc[si] = @intFromBool(is_idx);
@@ -4619,7 +4837,7 @@ index 00000000..8d5e0b34
 +                                for (segs, 0..) |seg, si| {
 +                                    const slot_st = &s.slots.items[seg.state.tp_slot_idx.?];
 +                                    if (r == slot_st.idx_rank) {
-+                                        const idx_pg: Attention.Pg = .{ .pt = slot_st.idx_pt.?.ptr, .ps = @intCast(s.idx_page_bytes / 2), .ptok = @intCast(s.kv_page_tokens) };
++                                        const idx_pg = s.makeIdxPg(layer, slot_st.idx_pt[r].?.ptr, null);
 +                                        const m: Attention.Media = .{ .delta = slot_st.rope_delta };
 +                                        try ak.encodeTpPoolSegPaged(rk.stream, qsa_geom, seg.tokens.len, s.c.eps, rk.pos0_arr + si * 4, ikc_base, pooled_base, ql.ikn, rk.rope_ptr, idx_pg, m);
 +                                    }
@@ -4764,8 +4982,9 @@ index 00000000..8d5e0b34
 +                const limit = (qsa_geom.top * qsa_geom.ratio) + qsa_geom.ratio - 1;
 +                if (z.sparse) {
 +                    const max_stride = @max(@as(usize, 1), cap / qsa_geom.ratio);
-+                    const step = @max(@as(usize, 1), 16384 / qsa_geom.ratio);
-+                    const bkt_stride = @min(max_stride, ((live / 16384) + 1) * step);
++                    const bstep = s.graph_bkt_step;
++                    const step = @max(@as(usize, 1), bstep / qsa_geom.ratio);
++                    const bkt_stride = @min(max_stride, ((live / bstep) + 1) * step);
 +                    z.score_stride = @max(z.score_stride, bkt_stride);
 +                    z.bytes[13] = n * z.score_stride * 4;
 +                } else {
@@ -4782,15 +5001,378 @@ index 00000000..8d5e0b34
 +            const start_i32: i32 = @intCast(st.base_pos);
 +            const driver = s.ranks[0].ctx.d;
 +
++            const ak0: *const Attention = if (idx_rank == 0) &(g.attention.?) else &(s.ranks[idx_rank].attn_k.?);
++            const use_dist_idx = paged and s.unified_idx and s.dist_qsa and slot_st.local_kv and
++                qsa_geom.ratio == 4 and (s.kv_page_tokens / qsa_geom.ratio) == 64 and
++                qsa_geom.top <= 512 and (s.world * qsa_geom.top) <= 2048 and
++                ak0.supportsDistQsa();
++
 +            var work_offs: [23]usize = @splat(0);
 +            var wcur: usize = 0;
 +            for ([_]usize{ 1, 7, 10, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22 }) |bi| {
 +                work_offs[bi] = wcur;
-+                const raw_b = if (bi == 13) @min(z.bytes[bi], sc_cap_bytes) else z.bytes[bi];
++                const raw_b = if (bi == 13)
++                    (if (use_dist_idx and z.sparse) s.qsa_sc_cap else @min(z.bytes[bi], sc_cap_bytes))
++                else
++                    z.bytes[bi];
 +                wcur += align256(raw_b);
 +            }
 +
 +            const qi = s.qsa_layer_idx[layer];
++            if (use_dist_idx) {
++                // Phase 1: Parallel local prep + local pool across all GPUs (0 P2P reads/writes).
++                var idx_d: usize = s.world;
++                while (idx_d > 0) {
++                    idx_d -= 1;
++                    const r = idx_d;
++                    const rk = &s.ranks[r];
++                    const ql = rk.qsa_layers[layer];
++                    const ak: *const Attention = if (r == 0) &(g.attention.?) else &(rk.attn_k.?);
++                    try rk.ctx.makeCurrent();
++                    const pos_ptr = if (s.in_graph_capture) (rk.pos0_arr + seg_idx * 4) else blk_dpos: {
++                        try driver.check(driver.api.cuMemsetD32Async(rk.pos0_buf, @bitCast(start_i32), 1, rk.stream.handle), "cuMemsetD32Async");
++                        break :blk_dpos rk.pos0_buf;
++                    };
++                    const kc_ptr = s.kv_arenas[r].?.ptr + qi * s.kv_layer_bytes;
++                    const vc_ptr = kc_ptr + s.kv_part_bytes;
++                    const rk_ikc = s.idx_arenas[r].?.ptr + qi * s.idx_layer_bytes;
++                    const rk_pooled = rk_ikc + s.idx_ikc_bytes;
++                    const rk_idx_pg = s.makeIdxPg(layer, slot_st.idx_pt[r].?.ptr, r);
++                    const kv_pg: Attention.Pg = .{ .pt = slot_st.kv_pt[r].?.ptr, .ps = @intCast(s.kv_page_bytes), .ptok = @intCast(s.kv_page_tokens) };
++
++                    var ptrs: [23]u64 = @splat(0);
++                    ptrs[0] = rk.qsa_proj + row_off * pw_r * 2;
++                    ptrs[1] = pos_ptr;
++                    ptrs[2] = ql.qn;
++                    ptrs[3] = ql.kn;
++                    ptrs[4] = ql.iqn;
++                    ptrs[5] = ql.ikn;
++                    ptrs[6] = rk.rope_ptr;
++                    ptrs[7] = rk.qsa_work + work_offs[7];
++                    ptrs[8] = kc_ptr;
++                    ptrs[9] = vc_ptr;
++                    ptrs[10] = rk.qsa_work + work_offs[10];
++                    ptrs[11] = rk_ikc;
++                    ptrs[12] = rk_pooled;
++
++                    const media: Attention.Media = if (st.base_pos < slot_st.rope3_frame_end and slot_st.rope3_dev[r] != null)
++                        .{ .rope3 = slot_st.rope3_dev[r].?.ptr, .frame_end = @intCast(slot_st.rope3_frame_end), .delta = slot_st.rope_delta }
++                    else if (slot_st.rope_delta != 0)
++                        .{ .rope3 = 0, .frame_end = 0, .delta = slot_st.rope_delta }
++                    else
++                        .{};
++
++                    try ak.encodeTpPrepPaged(rk.stream, qsa_geom, p, ptrs, true, true, kv_pg, rk_idx_pg, media);
++                    try ak.encodeTpPoolSegPaged(rk.stream, qsa_geom, n, s.c.eps, pos_ptr, rk_ikc, rk_pooled, ql.ikn, rk.rope_ptr, rk_idx_pg, media);
++                }
++
++                // Phase 2: Distributed local scoring + local top-K + 1-shot P2P All-Gather + parallel merge.
++                if (z.sparse) {
++                    const max_local_pages: usize = if (s.in_graph_capture)
++                        @max(@as(usize, 1), @min((z.score_stride + 63) / 64, s.idx_pages_per_gpu))
++                    else blk_mlp: {
++                        var m: usize = 0;
++                        for (0..s.world) |rr| m = @max(m, slot_st.idx_local_count[rr]);
++                        break :blk_mlp @max(@as(usize, 1), m);
++                    };
++                    const sc_stride = max_local_pages * 64;
++                    const per_row_gather = s.world * qsa_geom.top * 8;
++                    const per_row_sc = sc_stride * 4;
++                    const max_rows_raw = @max(@as(usize, 1), (s.qsa_sc_cap -| 512) / @max(@as(usize, 1), per_row_gather + per_row_sc));
++                    const chunk_rows = if (max_rows_raw >= 16) (max_rows_raw / 16) * 16 else max_rows_raw;
++                    const iq_row_bytes = qsa_geom.index_heads * qsa_geom.index_dim * 2;
++                    const ids_row_bytes = (try qsa_geom.ids()) * 4;
++                    const page_stride: i64 = @intCast(s.idx_page_bytes / 2);
++
++                    var r_off: usize = 0;
++                    var prev_used_pack = false;
++                    while (r_off < n) {
++                        const sub_rows = @min(chunk_rows, n - r_off);
++                        const msg_bytes = sub_rows * qsa_geom.top * 8;
++                        const gather_bytes = align256(s.world * msg_bytes);
++                        const has_prev_round = (r_off > 0) or (seg_idx > 0);
++                        const has_more_chunks = (r_off + sub_rows < n);
++                        const use_pack_gather = !s.in_graph_capture and sub_rows >= 16 and ak0.qsa_merge_topk_pack != null and ak0.qsa_unpack_blocks != null;
++
++                        // If the prior chunk used Gather-to-R0, Rank 0 must wait until peers finished
++                        // pulling r0_pack (which aliases sc_ptr) before Phase 2a overwrites sc_ptr.
++                        if (prev_used_pack) {
++                            const r0 = &s.ranks[0];
++                            try r0.ctx.makeCurrent();
++                            for (1..s.world) |peer| {
++                                try r0.stream.wait(s.ranks[peer].ev_kv2);
++                            }
++                        }
++
++                        // 2a. Local score + local top-K on each GPU (100% local VRAM + cp.async).
++                        idx_d = s.world;
++                        while (idx_d > 0) {
++                            idx_d -= 1;
++                            const r = idx_d;
++                            const rk = &s.ranks[r];
++                            const ak: *const Attention = if (r == 0) &(g.attention.?) else &(rk.attn_k.?);
++                            try rk.ctx.makeCurrent();
++                            const pos_ptr = if (s.in_graph_capture) (rk.pos0_arr + seg_idx * 4) else rk.pos0_buf;
++                            const gather_base = rk.qsa_work + work_offs[13];
++                            const sc_ptr = gather_base + gather_bytes;
++                            const my_pairs = gather_base + r * msg_bytes;
++                            const iq_ptr = rk.qsa_work + work_offs[10] + r_off * iq_row_bytes;
++                            const rk_pooled = s.idx_arenas[r].?.ptr + qi * s.idx_layer_bytes + s.idx_ikc_bytes;
++                            const lp_ptr = slot_st.idx_local_dev[r].?.ptr;
++                            const nlocal_ptr = lp_ptr + slot_st.idx_local_cnt_off;
++                            const grid_pages = if (s.in_graph_capture) max_local_pages else slot_st.idx_local_count[r];
++
++                            try ak.encodeTpLocalScoreTopk(
++                                rk.stream,
++                                qsa_geom,
++                                sub_rows,
++                                r_off,
++                                sc_stride,
++                                grid_pages,
++                                iq_ptr,
++                                rk_pooled,
++                                pos_ptr,
++                                sc_ptr,
++                                lp_ptr,
++                                nlocal_ptr,
++                                my_pairs,
++                                page_stride,
++                            );
++                            if (s.in_graph_capture) {
++                                if (has_prev_round) try s.p2pSignalAllPeers(r);
++                            } else if (use_pack_gather) {
++                                // Peers push into Rank 0 qsa_work: signal after Rank 0 finishes any
++                                // prior segment Phase 3 (dense or sparse) and current Phase 2a.
++                                if (r == 0) try rk.ev_kv2.record(rk.stream);
++                            } else {
++                                // Eager all-gather: every rank receives peer pushes into rk.qsa_work.
++                                // Signal after Phase 2a so peers wait until prior segment Phase 3
++                                // (dense or sparse) and prior chunk merge are done on every rank.
++                                try rk.ev_kv2.record(rk.stream);
++                            }
++                        }
++
++                        // 2b. 1-shot symmetric P2P All-Gather of local top-K pairs.
++                        if (s.in_graph_capture) {
++                            if (has_prev_round) {
++                                idx_d = s.world;
++                                while (idx_d > 0) {
++                                    idx_d -= 1;
++                                    try s.ranks[idx_d].ctx.makeCurrent();
++                                    try s.p2pWaitAllPeers(idx_d);
++                                }
++                            }
++                            const n_v4 = msg_bytes / 16;
++                            idx_d = s.world;
++                            while (idx_d > 0) {
++                                idx_d -= 1;
++                                const r = idx_d;
++                                const rk = &s.ranks[r];
++                                try rk.ctx.makeCurrent();
++                                const my_pairs = rk.qsa_work + work_offs[13] + r * msg_bytes;
++                                var pa: C.Args = .{};
++                                pa.add(@as(c_int, @intCast(s.world)));
++                                pa.add(@as(c_int, @intCast(r)));
++                                pa.add(my_pairs);
++                                pa.add(@as(c_int, @intCast(n_v4)));
++                                for (0..4) |pr| pa.add(if (pr < s.world) s.ranks[pr].qsa_work + work_offs[13] else @as(u64, 0));
++                                for (0..4) |pr| pa.add(if (pr < s.world) s.ranks[pr].p2p_flags else @as(u64, 0));
++                                pa.add(rk.p2p_send_seq);
++                                try C.launch.launch(rk.p2p_allgather_push, .{ .grid = .{ .x = 1, .y = @intCast(s.world - 1) }, .block = .{ .x = 256 } }, rk.stream, &pa);
++                            }
++                            idx_d = s.world;
++                            while (idx_d > 0) {
++                                idx_d -= 1;
++                                try s.ranks[idx_d].ctx.makeCurrent();
++                                try s.p2pWaitAllPeers(idx_d);
++                            }
++                        } else if (use_pack_gather) {
++                            // Eager prefill: Gather-to-R0 (12 MiB) -> Merge+Pack on R0 -> Packed Broadcast (3-6 MiB) = -63% to -69% PCIe traffic!
++                            const use_u16 = (st.base_pos + r_off + sub_rows) <= 65535 * qsa_geom.ratio;
++                            const pack_bytes = sub_rows * (qsa_geom.top + 4) * (if (use_u16) @as(usize, 2) else @as(usize, 4));
++                            const r0_gather = s.ranks[0].qsa_work + work_offs[13];
++                            const r0_pack = r0_gather + gather_bytes;
++
++                            // Peers 1..world-1 wait for Rank 0 Phase 2a (and any prior segment Phase 3),
++                            // then push their local top-K pairs ONLY to rank 0.
++                            for (1..s.world) |r| {
++                                const rk = &s.ranks[r];
++                                try rk.ctx.makeCurrent();
++                                try rk.stream.wait(s.ranks[0].ev_kv2);
++                                const my_pairs = rk.qsa_work + work_offs[13] + r * msg_bytes;
++                                try copyDtoD(driver, r0_gather + r * msg_bytes, my_pairs, msg_bytes, rk.stream);
++                                try rk.ev_kv.record(rk.stream);
++                            }
++
++                            // Rank 0 waits for peers, merges + emits local ids/nkr/spr + compact packed block IDs.
++                            {
++                                const r0 = &s.ranks[0];
++                                const ak_r0: *const Attention = &(g.attention.?);
++                                try r0.ctx.makeCurrent();
++                                for (1..s.world) |peer| {
++                                    try r0.stream.wait(s.ranks[peer].ev_kv);
++                                }
++                                try ak_r0.encodeTpMergeTopkPack(
++                                    r0.stream,
++                                    qsa_geom,
++                                    s.world,
++                                    sub_rows,
++                                    r_off,
++                                    use_u16,
++                                    r0_gather,
++                                    r0.pos0_buf,
++                                    r0.qsa_work + work_offs[14] + r_off * ids_row_bytes,
++                                    r0.qsa_work + work_offs[15] + r_off * 4,
++                                    r0.qsa_work + work_offs[16] + r_off * 4,
++                                    r0_pack,
++                                );
++                                try r0.ev_kv.record(r0.stream);
++                            }
++
++                            // Peers 1..world-1 pull compact packed block IDs (1-2 MiB) and unpack locally.
++                            const need_r0_pack_wait = has_more_chunks or has_next_seg;
++                            idx_d = s.world;
++                            while (idx_d > 1) {
++                                idx_d -= 1;
++                                const r = idx_d;
++                                const rk = &s.ranks[r];
++                                const ak: *const Attention = &(rk.attn_k.?);
++                                try rk.ctx.makeCurrent();
++                                try rk.stream.wait(s.ranks[0].ev_kv);
++                                const my_pack = rk.qsa_work + work_offs[13];
++                                try copyDtoD(driver, my_pack, r0_pack, pack_bytes, rk.stream);
++                                if (need_r0_pack_wait) try rk.ev_kv2.record(rk.stream);
++                                try ak.encodeTpUnpackBlocks(
++                                    rk.stream,
++                                    qsa_geom,
++                                    sub_rows,
++                                    r_off,
++                                    use_u16,
++                                    my_pack,
++                                    rk.pos0_buf,
++                                    rk.qsa_work + work_offs[14] + r_off * ids_row_bytes,
++                                    rk.qsa_work + work_offs[15] + r_off * 4,
++                                    rk.qsa_work + work_offs[16] + r_off * 4,
++                                );
++                            }
++                            try s.ranks[0].ctx.makeCurrent();
++                            if (!has_more_chunks and has_next_seg) {
++                                // Ensure Rank 0 does not start the next segment and overwrite r0_pack
++                                // while peers are still pulling r0_pack from this segment.
++                                for (1..s.world) |peer| {
++                                    try s.ranks[0].stream.wait(s.ranks[peer].ev_kv2);
++                                }
++                            }
++                            prev_used_pack = true;
++                            r_off += sub_rows;
++                            continue;
++                        } else {
++                            idx_d = s.world;
++                            while (idx_d > 0) {
++                                idx_d -= 1;
++                                const r = idx_d;
++                                const rk = &s.ranks[r];
++                                try rk.ctx.makeCurrent();
++                                for (0..s.world) |peer| {
++                                    if (peer != r) try rk.stream.wait(s.ranks[peer].ev_kv2);
++                                }
++                                const my_pairs = rk.qsa_work + work_offs[13] + r * msg_bytes;
++                                for (0..s.world) |peer| {
++                                    if (peer == r) continue;
++                                    try copyDtoD(driver, s.ranks[peer].qsa_work + work_offs[13] + r * msg_bytes, my_pairs, msg_bytes, rk.stream);
++                                }
++                                try rk.ev_kv.record(rk.stream);
++                            }
++                            idx_d = s.world;
++                            while (idx_d > 0) {
++                                idx_d -= 1;
++                                const r = idx_d;
++                                const rk = &s.ranks[r];
++                                try rk.ctx.makeCurrent();
++                                for (0..s.world) |peer| {
++                                    if (peer != r) try rk.stream.wait(s.ranks[peer].ev_kv);
++                                }
++                            }
++                        }
++
++                        // 2c. Parallel merge of world * top pairs -> bit-exact ids / nkr / spr on all GPUs.
++                        idx_d = s.world;
++                        while (idx_d > 0) {
++                            idx_d -= 1;
++                            const r = idx_d;
++                            const rk = &s.ranks[r];
++                            const ak: *const Attention = if (r == 0) &(g.attention.?) else &(rk.attn_k.?);
++                            try rk.ctx.makeCurrent();
++                            const pos_ptr = if (s.in_graph_capture) (rk.pos0_arr + seg_idx * 4) else rk.pos0_buf;
++                            try ak.encodeTpMergeTopk(
++                                rk.stream,
++                                qsa_geom,
++                                s.world,
++                                sub_rows,
++                                r_off,
++                                rk.qsa_work + work_offs[13],
++                                pos_ptr,
++                                rk.qsa_work + work_offs[14] + r_off * ids_row_bytes,
++                                rk.qsa_work + work_offs[15] + r_off * 4,
++                                rk.qsa_work + work_offs[16] + r_off * 4,
++                            );
++                        }
++
++                        prev_used_pack = false;
++                        r_off += sub_rows;
++                    }
++                }
++
++                // Phase 3: Parallel local attend + output_gate across all GPUs (no ids broadcast needed).
++                idx_d = s.world;
++                while (idx_d > 0) {
++                    idx_d -= 1;
++                    const r = idx_d;
++                    const rk = &s.ranks[r];
++                    const ql = rk.qsa_layers[layer];
++                    const ak: *const Attention = if (r == 0) &(g.attention.?) else &(rk.attn_k.?);
++                    const pwk: *const Pointwise.Kernels = if (r == 0) &(g.pointwise.?) else &(rk.pw_k.?);
++                    try rk.ctx.makeCurrent();
++
++                    const kc_ptr = s.kv_arenas[r].?.ptr + qi * s.kv_layer_bytes;
++                    const vc_ptr = kc_ptr + s.kv_part_bytes;
++                    var ptrs: [23]u64 = @splat(0);
++                    ptrs[0] = rk.qsa_proj + row_off * pw_r * 2;
++                    ptrs[1] = if (s.in_graph_capture) (rk.pos0_arr + seg_idx * 4) else rk.pos0_buf;
++                    ptrs[7] = rk.qsa_work + work_offs[7];
++                    ptrs[8] = kc_ptr;
++                    ptrs[9] = vc_ptr;
++                    ptrs[14] = rk.qsa_work + work_offs[14];
++                    ptrs[15] = rk.qsa_work + work_offs[15];
++                    ptrs[16] = rk.qsa_work + work_offs[16];
++                    ptrs[17] = rk.qsa_work + work_offs[17];
++                    ptrs[18] = rk.qsa_work + work_offs[18];
++                    ptrs[19] = rk.qsa_work + work_offs[19];
++                    ptrs[20] = rk.qsa_out + row_off * s.nq_r * 256 * 2;
++
++                    const kv_pg: Attention.Pg = .{ .pt = slot_st.kv_pt[r].?.ptr, .ps = @intCast(s.kv_page_bytes), .ptok = @intCast(s.kv_page_tokens) };
++                    try ak.encodeTpAttendPaged(rk.stream, qsa_geom, p, z, ptrs, kv_pg);
++
++                    const y_w = s.nq_r * 256;
++                    const gated_ptr = rk.qsa_gated + row_off * y_w * 2;
++                    var pa: C.Args = .{};
++                    pa.add(ptrs[20]);
++                    pa.add(ptrs[0]);
++                    pa.add(ql.qn);
++                    pa.add(gated_ptr);
++                    pa.add(@as(c_int, @intCast(n)));
++                    pa.add(@as(c_int, @intCast(y_w)));
++                    pa.add(@as(c_int, 1));
++                    pa.add(@as(c_int, @intCast(@intFromEnum(core.hc_pointwise.Op.output_gate))));
++                    pa.add(@as(c_int, @intCast(@intFromEnum(s.rounding))));
++                    pa.add(@as(c_int, @intCast(pw_r)));
++                    pa.add(@as(c_int, 256));
++                    pa.add(@as(c_int, 0));
++                    try C.launch.launch(pwk.f[0], .{ .grid = .{ .x = @intCast((n * y_w + 255) / 256) }, .block = .{ .x = 256 } }, rk.stream, &pa);
++                }
++                return;
++            }
++
 +            const l0 = if (!paged) slot_st.kv0_layout.layers[layer] else undefined;
 +            const l1 = if (!paged) slot_st.kv1_layout.layers[layer] else undefined;
 +            const idx_base = if (paged)
@@ -4801,13 +5383,12 @@ index 00000000..8d5e0b34
 +                slot_st.kv0_buf.?.ptr;
 +            const idx_ikc_ptr = if (paged) idx_base else (idx_base + l0.index.offset);
 +            const idx_pooled_ptr = if (paged) (idx_base + s.idx_ikc_bytes) else (idx_base + l0.pooled.offset);
-+            const idx_pg: Attention.Pg = if (paged) .{ .pt = slot_st.idx_pt.?.ptr, .ps = @intCast(s.idx_page_bytes / 2), .ptok = @intCast(s.kv_page_tokens) } else .{};
++            const idx_pg: Attention.IdxPg = if (paged) s.makeIdxPg(layer, slot_st.idx_pt[idx_rank].?.ptr, null) else .{};
 +            const idx_ids_ptr = s.ranks[idx_rank].qsa_work + work_offs[14];
 +            const idx_nkr_ptr = s.ranks[idx_rank].qsa_work + work_offs[15];
 +            const idx_spr_ptr = s.ranks[idx_rank].qsa_work + work_offs[16];
 +            const idx_pack_ptr = s.ranks[idx_rank].qsa_work + work_offs[13];
 +            const pack_bytes = n * (qsa_geom.top + 4) * 2;
-+            const ak0: *const Attention = if (idx_rank == 0) &(g.attention.?) else &(s.ranks[idx_rank].attn_k.?);
 +            const use_qsa_pack = slot_st.local_kv and !s.in_graph_capture and z.sparse and n >= 16 and
 +                ak0.qsa_pack_ids_u16 != null and ak0.qsa_unpack_ids_u16 != null and
 +                pack_bytes <= @min(z.bytes[13], sc_cap_bytes) and (st.base_pos + n) <= 65535 * qsa_geom.ratio;
@@ -5089,7 +5670,7 @@ index 00000000..8d5e0b34
 +                    else if (live <= limit)
 +                        2
 +                    else
-+                        @intCast(100 + (live / 16384));
++                        @intCast(100 + (live / s.graph_bkt_step));
 +                    key.seg_slot[si] = @intCast(slot_id);
 +                    key.seg_len[si] = @intCast(seg.tokens.len);
 +                    key.seg_fo[si] = @intFromBool(seg.state.final_only);
@@ -5600,7 +6181,7 @@ index 00000000..8d5e0b34
 +    try t.expectEqual(@as(?usize, null), selectPagedSlot(&.{}, 100, 100));
 +}
 diff --git a/zig/src/families/qwen4/engine.zig b/zig/src/families/qwen4/engine.zig
-index 93dee760..c019a88d 100644
+index 93dee760..fd4d2081 100644
 --- a/zig/src/families/qwen4/engine.zig
 +++ b/zig/src/families/qwen4/engine.zig
 @@ -152,6 +152,9 @@ pub fn Engine(comptime G: type) type {
@@ -5613,7 +6194,7 @@ index 93dee760..c019a88d 100644
              const mapped = if (G.kind == .metal and o.mapped != null)
                  try @import("core").safetensors.mapped_tables.bytes(e.reader.header)
              else
-@@ -190,7 +193,32 @@ pub fn Engine(comptime G: type) type {
+@@ -190,7 +193,49 @@ pub fn Engine(comptime G: type) type {
              if (use_exl3) {
                  if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
                  try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p);
@@ -5631,7 +6212,7 @@ index 93dee760..c019a88d 100644
 +                    for (e.model.layers) |layer| {
 +                        switch (layer.mixer) {
 +                            .linear => |w| {
-+                                inline for (.{ w.qkv, w.z, w.out }) |m| freed_dense += releaseMat(&e.weights, &e.gpu, m);
++                                inline for (.{ w.qkv, w.z, w.out, w.a, w.b }) |m| freed_dense += releaseMat(&e.weights, &e.gpu, m);
 +                            },
 +                            .indexed => |w| {
 +                                inline for (.{ w.q, w.k, w.v, w.index, w.out }) |m| freed_dense += releaseMat(&e.weights, &e.gpu, m);
@@ -5641,12 +6222,29 @@ index 93dee760..c019a88d 100644
 +                            inline for (.{ d.gate, d.up, d.down }) |m| freed_dense += releaseMat(&e.weights, &e.gpu, m);
 +                        }
 +                    }
-+                    if (freed_dense > 0) std.log.info("qwen4-tp: freed {d}MiB duplicate rank-0 dense weights", .{freed_dense >> 20});
++                    var freed_compact: usize = 0;
++                    if (comptime @hasDecl(G, "hasCompactHeadW8")) if (e.gpu.hasCompactHeadW8()) {
++                        const hm = e.model.head;
++                        freed_compact += e.weights.releaseBufferPtr(hm.weight.ptr) + e.weights.releaseBufferPtr(hm.scales.ptr) + e.weights.releaseBufferPtr(hm.biases.ptr);
++                    };
++                    if (comptime @hasDecl(G, "hasCompactHcW8")) if (e.gpu.hasCompactHcW8()) {
++                        for (e.model.layers) |layer| {
++                            inline for (.{ layer.attention, layer.mlp }) |hc| {
++                                inline for (.{ hc.down, hc.up }) |m| {
++                                    freed_compact += e.weights.releaseBufferPtr(m.weight.ptr);
++                                }
++                            }
++                        }
++                        inline for (.{ e.model.readout.down, e.model.readout.up }) |m| {
++                            freed_compact += e.weights.releaseBufferPtr(m.weight.ptr);
++                        }
++                    };
++                    if (freed_dense > 0 or freed_compact > 0) std.log.info("qwen4-tp: freed {d}MiB duplicate rank-0 dense + {d}MiB compacted head/HC weights", .{ freed_dense >> 20, freed_compact >> 20 });
 +                };
              } else if (e.c.experts > 0) {
                  if (use_tfp6) {
                      if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
-@@ -225,8 +253,16 @@ pub fn Engine(comptime G: type) type {
+@@ -225,8 +270,16 @@ pub fn Engine(comptime G: type) type {
              const slot_layout = if (loop_plan) |lp| lp.layout else try state_layout_mod.Layout.of(&e.c, e.o.capacity);
              e.slots = try a.alloc(Slot, e.o.streams);
              e.stage = .slots;
@@ -5665,7 +6263,7 @@ index 93dee760..c019a88d 100644
                  const last = b.allocate(e.plan.last_logits) catch |err| {
                      state.deinitDrained();
                      return err;
-@@ -234,6 +270,9 @@ pub fn Engine(comptime G: type) type {
+@@ -234,6 +287,9 @@ pub fn Engine(comptime G: type) type {
                  slot.* = .{ .state = state, .last = last };
                  e.created += 1;
              }
@@ -5675,7 +6273,7 @@ index 93dee760..c019a88d 100644
              return e;
          }
          fn atLeast(e: *const Self, stage: Stage) bool {
-@@ -274,7 +313,40 @@ pub fn Engine(comptime G: type) type {
+@@ -274,7 +330,40 @@ pub fn Engine(comptime G: type) type {
              a.destroy(e);
          }
          pub fn lease(e: *Self) !*Slot {
@@ -5716,7 +6314,7 @@ index 93dee760..c019a88d 100644
              for (e.slots) |*slot| if (!slot.leased) {
                  slot.leased = true;
                  slot.has_logits = false;
-@@ -336,6 +408,13 @@ pub fn Engine(comptime G: type) type {
+@@ -336,6 +425,13 @@ pub fn Engine(comptime G: type) type {
                  @memcpy(tokens[off..][0..item.tokens.len], item.tokens);
                  off += item.tokens.len;
              }
@@ -5730,7 +6328,7 @@ index 93dee760..c019a88d 100644
              var ls: [cfg.max_layers]graph.Layer = undefined;
              const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
              const profile = e.profiled(count);
-@@ -353,7 +432,7 @@ pub fn Engine(comptime G: type) type {
+@@ -353,7 +449,7 @@ pub fn Engine(comptime G: type) type {
              try e.scratch.rewind(0);
              try batch.begin();
              const Ops = @import("gpu_ops.zig").Ops(G);
@@ -5739,7 +6337,7 @@ index 93dee760..c019a88d 100644
              var patch_count: usize = 0;
              var patch_off: usize = 0;
              for (items) |item| {
-@@ -365,7 +444,7 @@ pub fn Engine(comptime G: type) type {
+@@ -365,7 +461,7 @@ pub fn Engine(comptime G: type) type {
                          const hi = @min(p0 + n, @as(usize, sp.at) + sp.n);
                          if (lo < hi) {
                              if (patch_count >= patches.len) return error.Qwen4BatchRows;
@@ -5748,7 +6346,7 @@ index 93dee760..c019a88d 100644
                              patch_count += 1;
                          }
                      }
-@@ -508,6 +587,13 @@ pub fn Engine(comptime G: type) type {
+@@ -508,6 +604,13 @@ pub fn Engine(comptime G: type) type {
                  @memcpy(tokens[off..][0..item.tokens.len], item.tokens);
                  off += item.tokens.len;
              }
@@ -5762,7 +6360,7 @@ index 93dee760..c019a88d 100644
              var ls: [cfg.max_layers]graph.Layer = undefined;
              const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
              e.gpu.begin() catch |err| {
-@@ -556,6 +642,9 @@ pub fn Engine(comptime G: type) type {
+@@ -556,6 +659,9 @@ pub fn Engine(comptime G: type) type {
              slot.state.vision = null;
              slot.leased = false;
              slot.has_logits = false;

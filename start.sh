@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Serve Qwen4-35B-A3B EXL3 (3.5 or 4.0 bpw) with patched TensorFold (v1.0) on sm_86 (2 or 4 GPUs).
+# Serve Qwen4-35B-A3B EXL3 (3.5 or 4.0 bpw) with patched TensorFold (v1.1) on sm_86 (2 or 4 GPUs).
 # Usage:
-#   ./start.sh                            4x 3060, 3.5 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 4 GiB, Adaptive MTP
-#   BPW=4.0 ./start.sh                    4x 3060, 4.0 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 4 GiB, Adaptive MTP
+#   ./start.sh                            4x 3060, 3.5 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 8 GiB, Adaptive MTP (k=1..5)
+#   BPW=4.0 ./start.sh                    4x 3060, 4.0 bpw, 512K ctx x par=8, Vision ON, Prefix Cache 8 GiB, Adaptive MTP (k=1..5)
 #   VISION=0 PROMPT_CACHE_GIB=0 ./start.sh  4x 3060 text-only max KV pool (1.13M @ 3.5bpw / 965K @ 4.0bpw)
 #   RANKS=2 BPW=3.5 ./start.sh            2x 3060 (24 GiB VRAM), 64K ctx x par=4, 89.6K Shared Paged NVFP4 KV
 #   RANKS=2 BPW=4.0 ./start.sh            2x 3060 (24 GiB VRAM), 32K ctx x par=2, 55.5K Shared Paged NVFP4 KV
@@ -75,6 +75,15 @@ ENV_CMD=(
 [[ -n "$ROLLBACK" ]] && ENV_CMD+=(TF_QWEN4_ROLLBACK="$ROLLBACK")
 [[ -n "$MTP_DRAFTS" ]] && ENV_CMD+=(TF_QWEN4_MTP_DRAFTS="$MTP_DRAFTS")
 [[ -n "${MTP_ADAPTIVE:-}" ]] && ENV_CMD+=(TF_QWEN4_MTP_ADAPTIVE="$MTP_ADAPTIVE")
+[[ -n "${MTP_ADAPTIVE_CAPS:-}" ]] && ENV_CMD+=(TF_QWEN4_MTP_ADAPTIVE_CAPS="$MTP_ADAPTIVE_CAPS")
+[[ -n "${PREFILL_ORDER:-}" ]] && ENV_CMD+=(TENSORFOLD_PREFILL_ORDER="$PREFILL_ORDER")
+[[ -n "${COMPACT_R0_VRAM:-}" ]] && ENV_CMD+=(TF_QWEN4_COMPACT_R0_VRAM="$COMPACT_R0_VRAM")
+[[ -n "${P2P_KV_BALANCED:-}" ]] && ENV_CMD+=(TF_QWEN4_P2P_KV_BALANCED="$P2P_KV_BALANCED")
+[[ -n "${UNIFIED_IDX:-}" ]] && ENV_CMD+=(TF_QWEN4_UNIFIED_IDX="$UNIFIED_IDX")
+[[ -n "${DIST_QSA:-}" ]] && ENV_CMD+=(TF_QWEN4_DIST_QSA="$DIST_QSA")
+[[ -n "${GRAPH_BKT_STEP:-}" ]] && ENV_CMD+=(TF_QWEN4_GRAPH_BKT_STEP="$GRAPH_BKT_STEP")
+[[ -n "${BATCH_QSA_EAGER:-}" ]] && ENV_CMD+=(TF_QWEN4_BATCH_QSA_EAGER="$BATCH_QSA_EAGER")
+[[ -n "${BATCH_SAMPLE:-}" ]] && ENV_CMD+=(TF_QWEN4_BATCH_SAMPLE="$BATCH_SAMPLE")
 [[ -n "$TP_HC" ]] && ENV_CMD+=(TF_QWEN4_TP_HC="$TP_HC")
 [[ -n "${REPL_HC:-}" ]] && ENV_CMD+=(TF_QWEN4_REPL_HC="$REPL_HC")
 [[ -n "$LOCAL_KV" ]] && ENV_CMD+=(TF_QWEN4_LOCAL_KV="$LOCAL_KV")

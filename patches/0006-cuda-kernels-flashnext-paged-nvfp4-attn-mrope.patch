@@ -1,14 +1,14 @@
-# Paged NVFP4 QSA attention, sparse index, and 3D M-RoPE CUDA kernels
+# Paged NVFP4 QSA attention, distributed local sparse index, and 3D M-RoPE CUDA kernels
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Adds Shared Paged NVFP4 QSA attention (ptok=256), sparse index kernels, CUDA 3D M-RoPE ([11,11,10]) for prefill/decode, and CUDA Graph dispatch.
-# Files (2): zig/kernels/cuda/flashnext_attn.cu, zig/src/families/flashnext/forward_graph.zig
+# Scope: Adds Shared Paged NVFP4 QSA attention (ptok=256), unified P2P idx pages with owner-filtered local prep/pool, 4-GPU distributed local QSA scoring + Top-512 merge/pack kernels, CUDA 3D M-RoPE ([11,11,10]), and CUDA Graph dispatch.
+# Files (6): zig/kernels/cuda/flashnext_attn.cu, zig/kernels/cuda/flashnext_attn_lanes.cuh, zig/kernels/cuda/flashnext_batch.cu, zig/kernels/cuda/flashnext_pages.cuh, zig/kernels/cuda/flashnext_qsa_tile.cuh, zig/src/families/flashnext/forward_graph.zig
 
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 45ddf68f..6a8edf44 100644
+index 45ddf68f..77304723 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
 @@ -3,6 +3,8 @@
@@ -29,7 +29,68 @@ index 45ddf68f..6a8edf44 100644
      const int axis = (d < half ? d : d - half) % 3;
      return pos < n ? rope3[axis * n + pos] : pos + delta;
  }
-@@ -207,9 +209,10 @@ extern "C" __global__ void __launch_bounds__(128)
+@@ -155,14 +157,17 @@ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* IKC, __nv_
+                                                               const int* POS0, const float* W,
+                                                               const float* INV, float eps, int R, int DI, int HALF,
+                                                               int RATIO, const int* rope3, int n, int delta,
+-                                                              const Pg& pg) {
++                                                              const IdxPg& pg) {
+     __shared__ float scratch[32];
+     __shared__ float xs[256];
+     const int p0 = POS0[0];
+     const int b = p0 / RATIO + blockIdx.x, d = threadIdx.x;
+     if (RATIO * b + RATIO > p0 + R) return;
++    if constexpr (PAGED) {
++        if (idx_pg_skip(pg, b / (pg.ptok / RATIO))) return;
++    }
+     // the block's keys: rows RATIO * b on, or (PAGED) the same rows of its one page (a page holds whole blocks)
+-    const __nv_bfloat16* keys = IKC + (PAGED ? page_row(pg, RATIO * b, pg.ptok, DI) : 0);
++    const __nv_bfloat16* keys = PAGED ? idx_page_ptr(IKC, pg, RATIO * b, pg.ptok, DI, 0) : IKC;
+     const long long first = PAGED ? 0 : static_cast<long long>(RATIO) * b;
+     float acc = bf(keys[first * DI + d]);
+     for (int k = 1; k < RATIO; ++k) acc = __fadd_rn(acc, bf(keys[(first + k) * DI + d]));
+@@ -172,29 +177,29 @@ __device__ __forceinline__ void fn_qsa_pool_body(const __nv_bfloat16* IKC, __nv_
+     const int p = partner(d, HALF);
+     const float xn = rbf(__fmul_rn(__fmul_rn(x, rinv), W[d]));
+     const float xpn = rbf(__fmul_rn(__fmul_rn(xs[p], rinv), W[p]));
+-    const long long at = PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI;
+-    POOLED[at + d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, rope3, n, delta), INV));
++    __nv_bfloat16* pooled_dst = PAGED ? idx_page_ptr_mut(POOLED, pg, b, pg.ptok / RATIO, DI, pg.pooled_off) : (POOLED + static_cast<long long>(b) * DI);
++    pooled_dst[d] = __float2bfloat16_rn(rope(xn, xpn, d, HALF, media_pos(RATIO * b, d, HALF, rope3, n, delta), INV));
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool(const __nv_bfloat16* IKC, __nv_bfloat16* POOLED,
+                                                               const int* POS0, const float* W,
+                                                               const float* INV, float eps, int R, int DI, int HALF,
+                                                               int RATIO) { flashnext_pdl::enter();
+-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, Pg{});
++    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, IdxPg{});
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128) fn_qsa_pool_media(const __nv_bfloat16* IKC, __nv_bfloat16* POOLED,
+                                                               const int* POS0, const float* W,
+                                                               const float* INV, float eps, int R, int DI, int HALF,
+                                                               int RATIO, const int* rope3, int n, int delta) { flashnext_pdl::enter();
+-    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, Pg{});
++    fn_qsa_pool_body<false>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, IdxPg{});
+ }
+ 
+ // fn_qsa_pool through a stream's page table: IKC and POOLED are its arena's slot in page 0.
+ extern "C" __global__ void __launch_bounds__(128)
+     fn_qsa_pool_paged(const __nv_bfloat16* IKC, __nv_bfloat16* POOLED,
+                       const int* POS0, const float* W, const float* INV,
+-                      float eps, int R, int DI, int HALF, int RATIO, Pg pg) { flashnext_pdl::enter();
++                      float eps, int R, int DI, int HALF, int RATIO, IdxPg pg) { flashnext_pdl::enter();
+     fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, nullptr, 0, 0, pg);
+ }
+ 
+@@ -202,14 +207,15 @@ extern "C" __global__ void __launch_bounds__(128)
+     fn_qsa_pool_media_paged(const __nv_bfloat16* IKC, __nv_bfloat16* POOLED,
+                             const int* POS0, const float* W, const float* INV,
+                             float eps, int R, int DI, int HALF, int RATIO, const int* rope3, int n, int delta,
+-                            Pg pg) { flashnext_pdl::enter();
++                            IdxPg pg) { flashnext_pdl::enter();
+     fn_qsa_pool_body<true>(IKC, POOLED, POS0, W, INV, eps, R, DI, HALF, RATIO, rope3, n, delta, pg);
  }
  
  // attention._scores, program (row, 64 blocks): the heads' sum of relu(q . k) / sqrt(DI), rows past TOP (DI 128).
@@ -39,11 +100,11 @@ index 45ddf68f..6a8edf44 100644
 +template <bool PAGED = false>
 +__device__ __forceinline__ void fn_qsa_scores_body(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
 +                                                    const int* POS0, float* SC, int NB, int HI,
-+                                                    int RATIO, int TOP, Pg pg = Pg{}) {
++                                                    int RATIO, int TOP, IdxPg pg = IdxPg{}) {
      constexpr int DI = 128;
      __shared__ float qs[8][DI];
      const int r = blockIdx.x, j = blockIdx.y;
-@@ -219,11 +222,13 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+@@ -219,11 +225,17 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
      __syncthreads();
      const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
      const float scale = __fsqrt_rn(static_cast<float>(DI));
@@ -53,12 +114,16 @@ index 45ddf68f..6a8edf44 100644
      for (int i = 0; i < 8; ++i) {
          const int b = j * 64 + warp * 8 + i;
 -        raw[i] = b < complete ? *reinterpret_cast<const uint2*>(POOLED + static_cast<long long>(b) * DI + 4 * lane) : make_uint2(0, 0);
-+        const long long off = b < complete ? ((PAGED ? page_row(pg, b, per, DI) : static_cast<long long>(b) * DI) + 4 * lane) : 0;
-+        raw[i] = b < complete ? *reinterpret_cast<const uint2*>(POOLED + off) : make_uint2(0, 0);
++        if (b < complete) {
++            const __nv_bfloat16* src = PAGED ? idx_page_ptr(POOLED, pg, b, per, DI, pg.pooled_off) : (POOLED + static_cast<long long>(b) * DI);
++            raw[i] = *reinterpret_cast<const uint2*>(src + 4 * lane);
++        } else {
++            raw[i] = make_uint2(0, 0);
++        }
      }
  #pragma unroll
      for (int i = 0; i < 8; ++i) {
-@@ -241,6 +246,18 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
+@@ -241,6 +253,18 @@ extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores(const __nv_bfloa
      }
  }
  
@@ -70,14 +135,20 @@ index 45ddf68f..6a8edf44 100644
 +
 +extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_gen_paged(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
 +                                                                          const int* POS0, float* SC, int NB, int HI,
-+                                                                          int RATIO, int TOP, Pg pg) { flashnext_pdl::enter();
++                                                                          int RATIO, int TOP, IdxPg pg) { flashnext_pdl::enter();
 +    fn_qsa_scores_body<true>(IQ, POOLED, POS0, SC, NB, HI, RATIO, TOP, pg);
 +}
 +
  // A row, KV head and chunk: stage its key addresses once a tile, then retain the online softmax and partials.
  template <int NB, bool ONE = false, bool FUSE = false, bool PAGED = false>
  __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_bfloat16* KC,
-@@ -583,3 +600,1982 @@ extern "C" __global__ void __launch_bounds__(256)
+@@ -578,8 +602,2152 @@ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16*, const __nv
+ extern "C" __global__ void __launch_bounds__(256)
+     fn_qsa_scores_paged(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
+                         const int* POS0, float* SC, int NB, int RATIO, int TOP, int rows,
+-                        Pg pg) { flashnext_pdl::enter();
++                        IdxPg pg) { flashnext_pdl::enter();
+     qsa_tile::scores_body<8, 4, true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
  }
  
  #include "flashnext_attn_lanes.cuh"
@@ -180,14 +251,19 @@ index 45ddf68f..6a8edf44 100644
 +    __nv_bfloat16* Q, unsigned char* KC, unsigned char* VC,
 +    __nv_bfloat16* IQ, __nv_bfloat16* IKC,
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
-+    Pg kv_pg = Pg{}, Pg idx_pg = Pg{}, const int* rope3 = nullptr, int n_rope3 = 0, int delta = 0) {
++    Pg kv_pg = Pg{}, IdxPg idx_pg = IdxPg{}, const int* rope3 = nullptr, int n_rope3 = 0, int delta = 0) {
 +    __shared__ float scratch[32];
 +    const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
 +    const int pos = POS0[0] + r;
 +    const long long row = static_cast<long long>(r) * PW;
 +    if (head >= NQ + NKV + NI) {
-+        const long long at = PAGED ? page_row(idx_pg, pos, idx_pg.ptok, IHD) : static_cast<long long>(pos) * IHD;
-+        if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
++        if (d < IHD) {
++            if constexpr (PAGED) {
++                if (idx_pg_skip(idx_pg, pos / idx_pg.ptok)) return;
++            }
++            __nv_bfloat16* dst = PAGED ? idx_page_ptr_mut(IKC, idx_pg, pos, idx_pg.ptok, IHD, 0) : (IKC + static_cast<long long>(pos) * IHD);
++            dst[d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
++        }
 +        return;
 +    }
 +    const bool index = head >= NQ + NKV;
@@ -681,7 +757,7 @@ index 45ddf68f..6a8edf44 100644
 +    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
 +    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
-+    Pg kv_pg, Pg idx_pg) {
++    Pg kv_pg, IdxPg idx_pg) {
 +    flashnext_pdl::enter();
 +    fn_attn::fn_attn_prep_qkv_body<1, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg);
 +}
@@ -691,7 +767,7 @@ index 45ddf68f..6a8edf44 100644
 +    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
 +    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
-+    Pg kv_pg, Pg idx_pg) {
++    Pg kv_pg, IdxPg idx_pg) {
 +    flashnext_pdl::enter();
 +    fn_attn::fn_attn_prep_qkv_body<2, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg);
 +}
@@ -703,7 +779,7 @@ index 45ddf68f..6a8edf44 100644
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
 +    const int* rope3, int n_rope3, int delta) {
 +    flashnext_pdl::enter();
-+    fn_attn::fn_attn_prep_qkv_body<1, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, Pg{}, rope3, n_rope3, delta);
++    fn_attn::fn_attn_prep_qkv_body<1, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, IdxPg{}, rope3, n_rope3, delta);
 +}
 +
 +extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_nvfp4_media(
@@ -713,7 +789,7 @@ index 45ddf68f..6a8edf44 100644
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
 +    const int* rope3, int n_rope3, int delta) {
 +    flashnext_pdl::enter();
-+    fn_attn::fn_attn_prep_qkv_body<2, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, Pg{}, rope3, n_rope3, delta);
++    fn_attn::fn_attn_prep_qkv_body<2, false>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, Pg{}, IdxPg{}, rope3, n_rope3, delta);
 +}
 +
 +extern "C" __global__ void __launch_bounds__(256) fn_attn_prep_fp8_paged_media(
@@ -721,7 +797,7 @@ index 45ddf68f..6a8edf44 100644
 +    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
 +    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
-+    const int* rope3, int n_rope3, int delta, Pg kv_pg, Pg idx_pg) {
++    const int* rope3, int n_rope3, int delta, Pg kv_pg, IdxPg idx_pg) {
 +    flashnext_pdl::enter();
 +    fn_attn::fn_attn_prep_qkv_body<1, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg, rope3, n_rope3, delta);
 +}
@@ -731,7 +807,7 @@ index 45ddf68f..6a8edf44 100644
 +    const float* IW, const float* INV, __nv_bfloat16* Q, unsigned char* KC,
 +    unsigned char* VC, __nv_bfloat16* IQ, __nv_bfloat16* IKC,
 +    float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
-+    const int* rope3, int n_rope3, int delta, Pg kv_pg, Pg idx_pg) {
++    const int* rope3, int n_rope3, int delta, Pg kv_pg, IdxPg idx_pg) {
 +    flashnext_pdl::enter();
 +    fn_attn::fn_attn_prep_qkv_body<2, true>(P, POS0, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD, HALF, kv_pg, idx_pg, rope3, n_rope3, delta);
 +}
@@ -785,7 +861,8 @@ index 45ddf68f..6a8edf44 100644
 +    int write_ikc[16];
 +    int rope_delta[16];
 +    int count;
-+    int _pad;
++    int idx_rank_shift;
++    unsigned long long idx_bases[4];
 +};
 +
 +struct QsaBatchMeta {
@@ -816,17 +893,17 @@ index 45ddf68f..6a8edf44 100644
 +    const int pos = POS0[si] + r;
 +    const long long row = static_cast<long long>(gr) * PW;
 +    if (head >= NQ + NKV + NI) {
-+        __nv_bfloat16* IKC = nullptr;
-+        long long at = 0;
-+        if constexpr (PAGED) {
-+            IKC = reinterpret_cast<__nv_bfloat16*>(meta.ikc);
-+            const Pg idx_pg{reinterpret_cast<const int*>(meta.idx_pt[si]), meta.idx_ps, meta.idx_ptok};
-+            at = page_row(idx_pg, pos, idx_pg.ptok, IHD);
-+        } else {
-+            IKC = reinterpret_cast<__nv_bfloat16*>(meta.ikc[si]);
-+            at = static_cast<long long>(pos) * IHD;
++        if (d < IHD) {
++            __nv_bfloat16* dst = nullptr;
++            if constexpr (PAGED) {
++                IdxPg ipg{reinterpret_cast<const int*>(meta.idx_pt[si]), meta.idx_ps, meta.idx_ptok, meta.idx_rank_shift, 0,
++                          {meta.idx_bases[0], meta.idx_bases[1], meta.idx_bases[2], meta.idx_bases[3]}};
++                dst = idx_page_ptr_mut(reinterpret_cast<__nv_bfloat16*>(meta.ikc), ipg, pos, ipg.ptok, IHD, 0);
++            } else {
++                dst = reinterpret_cast<__nv_bfloat16*>(meta.ikc[si]) + static_cast<long long>(pos) * IHD;
++            }
++            dst[d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
 +        }
-+        if (d < IHD) IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
 +        return;
 +    }
 +    const bool index = head >= NQ + NKV;
@@ -1505,7 +1582,7 @@ index 45ddf68f..6a8edf44 100644
 +__device__ __forceinline__ void fn_qsa_scores_tc_body(
 +    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
 +    const int* __restrict__ POS0, float* __restrict__ SC,
-+    int R, int NB, int HI, int RATIO, int TOP, Pg pg = Pg{}) {
++    int R, int NB, int HI, int RATIO, int TOP, IdxPg pg = IdxPg{}) {
 +    constexpr int DI = 128;
 +    const int r0 = blockIdx.x * 16, b0 = blockIdx.y * 64;
 +    const int pos0 = POS0[0];
@@ -1526,10 +1603,23 @@ index 45ddf68f..6a8edf44 100644
 +        const int br = idx >> 4;
 +        const int dc = (idx & 15) << 3;
 +        const int gb = b0 + br;
-+        const long long p_off = PAGED
-+            ? ((gb < max_complete) ? (page_row(pg, gb, per, DI) + dc) : 0)
-+            : (static_cast<long long>(min(gb, max_complete - 1)) * DI + dc);
-+        qmm_frag::cp16z(&smem_P[br][dc], POOLED + p_off, gb < max_complete);
++        if constexpr (PAGED) {
++            if (idx_pg_shift(pg) == 0) {
++                const long long p_off = (gb < max_complete) ? (static_cast<long long>(pg.pt[gb / per]) * pg.ps + static_cast<long long>(gb % per) * DI + dc) : 0;
++                qmm_frag::cp16z(&smem_P[br][dc], POOLED + p_off, gb < max_complete);
++            } else {
++                // Ampere sm_86 cp.async does not support peer UVA addresses; use coalesced 16B global/P2P loads.
++                if (gb < max_complete) {
++                    const __nv_bfloat16* p_src = idx_page_ptr(POOLED, pg, gb, per, DI, pg.pooled_off) + dc;
++                    *reinterpret_cast<uint4*>(&smem_P[br][dc]) = *reinterpret_cast<const uint4*>(p_src);
++                } else {
++                    *reinterpret_cast<uint4*>(&smem_P[br][dc]) = make_uint4(0, 0, 0, 0);
++                }
++            }
++        } else {
++            const long long p_off = static_cast<long long>(min(gb, max_complete - 1)) * DI + dc;
++            qmm_frag::cp16z(&smem_P[br][dc], POOLED + p_off, gb < max_complete);
++        }
 +    }
 +
 +    float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1589,10 +1679,156 @@ index 45ddf68f..6a8edf44 100644
 +extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc_paged(
 +    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
 +    const int* __restrict__ POS0, float* __restrict__ SC,
-+    int R, int NB, int HI, int RATIO, int TOP, Pg pg) {
++    int R, int NB, int HI, int RATIO, int TOP, IdxPg pg) {
 +    flashnext_pdl::enter();
 +    fn_qsa_scores_tc_body<true>(IQ, POOLED, POS0, SC, R, NB, HI, RATIO, TOP, pg);
 +}
++
++// Distributed local QSA scoring (decode / small R): 100% local VRAM, 1 CTA = (row r, local page lp = 64 pooled blocks).
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_local(
++    const __nv_bfloat16* __restrict__ IQ,
++    const __nv_bfloat16* __restrict__ LOCAL_POOLED,
++    const int* __restrict__ POS0,
++    float* __restrict__ SC,
++    const LocalPage* __restrict__ LP,
++    const int* __restrict__ NLOCAL_PTR,
++    long long PAGE_STRIDE,
++    int ROW_OFF, int SC_STRIDE, int HI, int RATIO, int TOP) {
++    flashnext_pdl::enter();
++    constexpr int DI = 128;
++    const int lp = blockIdx.y;
++    const int nlocal = NLOCAL_PTR[0];
++    if (lp >= nlocal) return;
++    const int r = blockIdx.x;
++    const int complete = (POS0[0] + ROW_OFF + r + 1) / RATIO;
++    const LocalPage page = LP[lp];
++    const int gb0 = page.global_page * 64;
++    if (complete <= TOP || gb0 >= complete) return;
++
++    __shared__ float qs[8][DI];
++    for (int e = threadIdx.x; e < HI * DI; e += blockDim.x) {
++        qs[e / DI][e % DI] = bf(IQ[static_cast<long long>(r) * HI * DI + e]);
++    }
++    __syncthreads();
++
++    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    const float scale = __fsqrt_rn(static_cast<float>(DI));
++    const __nv_bfloat16* page_base = LOCAL_POOLED + static_cast<long long>(page.local_id) * PAGE_STRIDE;
++    uint2 raw[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int in_p = warp * 8 + i;
++        const int gb = gb0 + in_p;
++        if (gb < complete) {
++            raw[i] = *reinterpret_cast<const uint2*>(page_base + static_cast<long long>(in_p) * DI + 4 * lane);
++        } else {
++            raw[i] = make_uint2(0, 0);
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const int in_p = warp * 8 + i;
++        const int gb = gb0 + in_p;
++        if (gb >= complete) break;
++        const __nv_bfloat16* kb = reinterpret_cast<const __nv_bfloat16*>(&raw[i]);
++        float total = 0.0f;
++        for (int h = 0; h < HI; ++h) {
++            float part = 0.0f;
++#pragma unroll
++            for (int e = 0; e < 4; ++e) part = __fmaf_rn(bf(kb[e]), qs[h][4 * lane + e], part);
++            total = __fadd_rn(total, fmaxf(warp_sum(part), 0.0f));
++        }
++        if (lane == 0) SC[static_cast<long long>(r) * SC_STRIDE + lp * 64 + in_p] = __fdiv_rn(total, scale);
++    }
++}
++
++// Distributed local QSA Tensor Core scoring (prefill R >= 16): 100% local VRAM + cp.async, 1 CTA = (16 rows, 1 local page).
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_scores_tc_local(
++    const __nv_bfloat16* __restrict__ IQ,
++    const __nv_bfloat16* __restrict__ LOCAL_POOLED,
++    const int* __restrict__ POS0,
++    float* __restrict__ SC,
++    const LocalPage* __restrict__ LP,
++    const int* __restrict__ NLOCAL_PTR,
++    long long PAGE_STRIDE,
++    int R, int ROW_OFF, int SC_STRIDE, int HI, int RATIO, int TOP) {
++    flashnext_pdl::enter();
++    constexpr int DI = 128;
++    const int lp = blockIdx.y;
++    const int nlocal = NLOCAL_PTR[0];
++    if (lp >= nlocal) return;
++    const int r0 = blockIdx.x * 16;
++    const int r_max = min(r0 + 15, R - 1);
++    const int pos0 = POS0[0] + ROW_OFF;
++    const int max_complete = (pos0 + r_max + 1) / RATIO;
++    const LocalPage page = LP[lp];
++    const int gb0 = page.global_page * 64;
++    if (max_complete <= TOP || gb0 >= max_complete) return;
++
++    __shared__ __align__(16) __nv_bfloat16 smem_Q[16][DI + 8];
++    __shared__ __align__(16) __nv_bfloat16 smem_P[64][DI + 8];
++
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const int g = lane >> 2, t = lane & 3;
++    const __nv_bfloat16* page_base = LOCAL_POOLED + static_cast<long long>(page.local_id) * PAGE_STRIDE;
++
++#pragma unroll
++    for (int step = 0; step < 4; ++step) {
++        const int idx = tid + step * 256;
++        const int br = idx >> 4;
++        const int dc = (idx & 15) << 3;
++        const int gb = gb0 + br;
++        qmm_frag::cp16z(&smem_P[br][dc], page_base + static_cast<long long>(br) * DI + dc, gb < max_complete);
++    }
++
++    float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int h = 0; h < HI; ++h) {
++        {
++            const int qr_off = tid >> 4;
++            const int dc = (tid & 15) << 3;
++            const int gr = r0 + qr_off;
++            qmm_frag::cp16z(&smem_Q[qr_off][dc], IQ + (static_cast<long long>(min(gr, R - 1)) * HI + h) * DI + dc, gr < R);
++        }
++        qmm_frag::commit();
++        qmm_frag::wait<0>();
++        __syncthreads();
++
++        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++#pragma unroll
++        for (int ks = 0; ks < DI / 16; ks += 2) {
++            uint32_t a0[4], a1[4], b[4];
++            qmm_frag::ldmatrix4(a0, &smem_Q[lane % 16][ks * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(a1, &smem_Q[lane % 16][(ks + 1) * 16 + (lane / 16) * 8]);
++            qmm_frag::ldmatrix4(b, &smem_P[warp * 8 + lane % 8][ks * 16 + (lane / 8) * 8]);
++            qmm_frag::mma(acc, a0, b[0], b[1]);
++            qmm_frag::mma(acc, a1, b[2], b[3]);
++        }
++#pragma unroll
++        for (int e = 0; e < 4; ++e) tot[e] = __fadd_rn(tot[e], fmaxf(acc[e], 0.0f));
++        __syncthreads();
++    }
++
++    const float scale = __fsqrt_rn(static_cast<float>(DI));
++    const int r_top = r0 + g, r_bot = r0 + g + 8;
++    const int in0 = warp * 8 + 2 * t, in1 = in0 + 1;
++    const int gb_c0 = gb0 + in0, gb_c1 = gb0 + in1;
++    const int lc0 = lp * 64 + in0, lc1 = lp * 64 + in1;
++    if (r_top < R) {
++        const int comp = (pos0 + r_top + 1) / RATIO;
++        if (comp > TOP) {
++            if (gb_c0 < comp) SC[static_cast<long long>(r_top) * SC_STRIDE + lc0] = __fdiv_rn(tot[0], scale);
++            if (gb_c1 < comp) SC[static_cast<long long>(r_top) * SC_STRIDE + lc1] = __fdiv_rn(tot[1], scale);
++        }
++    }
++    if (r_bot < R) {
++        const int comp = (pos0 + r_bot + 1) / RATIO;
++        if (comp > TOP) {
++            if (gb_c0 < comp) SC[static_cast<long long>(r_bot) * SC_STRIDE + lc0] = __fdiv_rn(tot[2], scale);
++            if (gb_c1 < comp) SC[static_cast<long long>(r_bot) * SC_STRIDE + lc1] = __fdiv_rn(tot[3], scale);
++        }
++    }
++}
++
 +
 +extern "C" __global__ void __launch_bounds__(128) fn_attn_chunks_q4_sparse_fp8(
 +    const __nv_bfloat16* Q, const unsigned char* KC, const unsigned char* VC,
@@ -2060,6 +2296,639 @@ index 45ddf68f..6a8edf44 100644
 +        SPR[r] = 1;
 +    }
 +}
+diff --git a/zig/kernels/cuda/flashnext_attn_lanes.cuh b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+index 5e37f99c..eecb2e72 100644
+--- a/zig/kernels/cuda/flashnext_attn_lanes.cuh
++++ b/zig/kernels/cuda/flashnext_attn_lanes.cuh
+@@ -30,7 +30,7 @@ extern "C" __global__ void __launch_bounds__(128)
+                       const float* INV, float eps, int DI, int HALF, int RATIO) { flashnext_pdl::enter();
+     const int l = blockIdx.y;
+     fn_qsa_pool_body<false>(fn_lanes::at(LP, l, 2), fn_lanes::at(LP, l, 3), fn_lanes::pos(LI, l), W, INV, eps,
+-                            fn_lanes::rows(LI, l), DI, HALF, RATIO, nullptr, 0, 0, Pg{});
++                            fn_lanes::rows(LI, l), DI, HALF, RATIO, nullptr, 0, 0, IdxPg{});
+ }
+ 
+ // fn_attn_chunks_ahead over a shared round's rows: each row's keys and values from its lane.
+@@ -60,5 +60,5 @@ extern "C" __global__ void __launch_bounds__(256)
+     if (static_cast<int>(blockIdx.x) * 8 >= rows) return;
+     qsa_tile::scores_body<8, 4, false>(IQ + static_cast<long long>(r0) * 4 * 128, fn_lanes::at(LP, l, 3),
+                                        fn_lanes::pos(LI, l), SC + static_cast<long long>(r0) * NB, NB, RATIO, TOP, rows,
+-                                       Pg{});
++                                       IdxPg{});
+ }
+diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
+index bb09f36f..06c123ea 100644
+--- a/zig/kernels/cuda/flashnext_batch.cu
++++ b/zig/kernels/cuda/flashnext_batch.cu
+@@ -560,6 +560,501 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const flo
+     fn_qsa_select_body(sc, LI + LI[4 * MAX + blockIdx.x], ids, nkr, spr, nb, idw, top, ratio);
+ }
+ 
++struct QsaLocalPage {
++    int global_page;
++    int local_id;
++};
++
++// Distributed QSA stage 1: each rank selects its local top-K (key, global_block_id) pairs per row.
++// Pads with (0u, -1) when local_valid < top. Ties broken by smaller local index == smaller global_block_id.
++extern "C" __global__ void __launch_bounds__(1024) fn_qsa_local_topk(
++    const float* __restrict__ sc,
++    const int* __restrict__ pos0,
++    const QsaLocalPage* __restrict__ lp,
++    const int* __restrict__ nlocal_ptr,
++    uint2* __restrict__ out_pairs,
++    int row_off, int sc_stride, int top, int ratio) {
++    flashnext_pdl::enter();
++    __shared__ int hist[256];
++    __shared__ int warp_sums[32];
++    __shared__ uint32_t cut_s;
++    __shared__ int need_s;
++    __shared__ int local_valid_s;
++
++    const int r = blockIdx.x;
++    const int end = *pos0 + row_off + r + 1;
++    const int complete = end / ratio;
++    if (complete <= top) return;
++
++    const int nlocal = *nlocal_ptr;
++    if (threadIdx.x == 0) {
++        const int last_gp = complete >> 6;
++        const int rem = complete & 63;
++        int lo = 0, hi = nlocal;
++        while (lo < hi) {
++            const int mid = (lo + hi) >> 1;
++            if (lp[mid].global_page < last_gp) lo = mid + 1;
++            else hi = mid;
++        }
++        int valid = lo * 64;
++        if (lo < nlocal && lp[lo].global_page == last_gp) valid += rem;
++        local_valid_s = valid;
++    }
++    __syncthreads();
++    const int local_valid = local_valid_s;
++
++    const float* row = sc + static_cast<long long>(r) * sc_stride;
++    uint2* out = out_pairs + static_cast<size_t>(r) * static_cast<size_t>(top);
++
++    if (local_valid <= top) {
++        for (int i = threadIdx.x; i < top; i += blockDim.x) {
++            if (i < local_valid) {
++                const int gb = lp[i >> 6].global_page * 64 + (i & 63);
++                out[i] = make_uint2(fn_qsa_key(row[i]), static_cast<uint32_t>(gb));
++            } else {
++                out[i] = make_uint2(0u, 0xffffffffu);
++            }
++        }
++        return;
++    }
++
++    uint32_t cut = 0;
++    int need = top;
++    const int lane = threadIdx.x & 31;
++    for (int p = 0; p < 4; ++p) {
++        const int shift = 24 - 8 * p;
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
++        __syncthreads();
++        constexpr int U = 8;
++        for (int b0 = 0; b0 < local_valid; b0 += U * blockDim.x) {
++            float v[U];
++#pragma unroll
++            for (int u = 0; u < U; ++u) {
++                const int b = b0 + u * blockDim.x + threadIdx.x;
++                v[u] = b < local_valid ? row[b] : 0.0f;
++            }
++#pragma unroll
++            for (int u = 0; u < U; ++u) {
++                const int b = b0 + u * blockDim.x + threadIdx.x;
++                const uint32_t k = fn_qsa_key(v[u]);
++                if (b < local_valid && (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8)))) {
++                    atomicAdd(&hist[(k >> shift) & 0xFF], 1);
++                }
++            }
++        }
++        __syncthreads();
++        if (threadIdx.x < 32) fn_qsa_bin_cut(hist, need, cut, shift, &cut_s, &need_s);
++        __syncthreads();
++        cut = cut_s;
++        need = need_s;
++        __syncthreads();
++    }
++
++    const int warps = static_cast<int>(blockDim.x) >> 5, warp = threadIdx.x >> 5;
++    const int steps = (local_valid + 32 * warps - 1) / (32 * warps);
++    const int w0 = warp * steps * 32;
++    const unsigned below = (1u << lane) - 1u;
++    int na = 0, ne = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < local_valid ? fn_qsa_key(row[b]) : 0u;
++        na += __popc(__ballot_sync(0xffffffffu, b < local_valid && k > cut));
++        ne += __popc(__ballot_sync(0xffffffffu, b < local_valid && k == cut));
++    }
++    int total = 0;
++    const int eq_before = __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? ne : 0, warp_sums, &total), 0) - ne;
++    const int take = max(0, min(ne, need - eq_before));
++    const int mine = na + take;
++    int place = __shfl_sync(0xffffffffu, fn_block_scan(lane == 0 ? mine : 0, warp_sums, &total), 0) - mine;
++    int eq_seen = 0;
++    for (int st = 0; st < steps; ++st) {
++        const int b = w0 + st * 32 + lane;
++        const uint32_t k = b < local_valid ? fn_qsa_key(row[b]) : 0u;
++        const unsigned eq = __ballot_sync(0xffffffffu, b < local_valid && k == cut);
++        const bool chosen = b < local_valid && (k > cut || (k == cut && eq_seen + __popc(eq & below) < take));
++        const unsigned ch = __ballot_sync(0xffffffffu, chosen);
++        if (chosen) {
++            const int at = place + __popc(ch & below);
++            const int gb = lp[b >> 6].global_page * 64 + (b & 63);
++            out[at] = make_uint2(k, static_cast<uint32_t>(gb));
++        }
++        place += __popc(ch);
++        eq_seen += __popc(eq);
++    }
++}
++
++// Distributed QSA stage 2: merge world * top (<= 2048) pairs in shared memory, bit-exact tie-break by
++// smallest global_block_id, bitonic sort ascending, and emit ids / nkr / spr.
++extern "C" __global__ void __launch_bounds__(1024) fn_qsa_merge_topk(
++    const uint2* __restrict__ gather_buf,
++    const int* __restrict__ pos0,
++    int* __restrict__ ids,
++    int* __restrict__ nkr,
++    int* __restrict__ spr,
++    int world, int R, int row_off, int idw, int top, int ratio) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int end = *pos0 + row_off + r + 1;
++    const int complete = end / ratio;
++    if (complete <= top) {
++        if (tid == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++        }
++        return;
++    }
++
++    __shared__ uint32_t s_key[2048];
++    __shared__ int s_gb[2048];
++    __shared__ int chosen[512];
++    __shared__ int hist[256];
++    __shared__ uint32_t cut_s;
++    __shared__ int need_s;
++    __shared__ int eq_total_s;
++    __shared__ int out_cnt_s;
++
++    const int M = world * top;
++    for (int i = tid; i < M; i += blockDim.x) {
++        const int p = i / top;
++        const int j = i - p * top;
++        const uint2 pair = gather_buf[(static_cast<size_t>(p) * static_cast<size_t>(R) + static_cast<size_t>(r)) * static_cast<size_t>(top) + j];
++        s_key[i] = pair.x;
++        s_gb[i] = static_cast<int>(pair.y);
++    }
++    __syncthreads();
++
++    uint32_t cut = 0;
++    int need = top;
++    for (int p = 0; p < 4; ++p) {
++        const int shift = 24 - 8 * p;
++        if (tid < 256) hist[tid] = 0;
++        __syncthreads();
++        for (int i = tid; i < M; i += blockDim.x) {
++            if (s_gb[i] >= 0) {
++                const uint32_t k = s_key[i];
++                if (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8))) {
++                    atomicAdd(&hist[(k >> shift) & 0xFF], 1);
++                }
++            }
++        }
++        __syncthreads();
++        if (tid < 32) fn_qsa_bin_cut(hist, need, cut, shift, &cut_s, &need_s);
++        __syncthreads();
++        cut = cut_s;
++        need = need_s;
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        eq_total_s = 0;
++        out_cnt_s = 0;
++    }
++    __syncthreads();
++    int my_eq = 0;
++    for (int i = tid; i < M; i += blockDim.x) {
++        if (s_gb[i] >= 0 && s_key[i] == cut) ++my_eq;
++    }
++    if (my_eq > 0) atomicAdd(&eq_total_s, my_eq);
++    __syncthreads();
++
++    uint32_t inv_gb_cut = 0u;
++    if (eq_total_s > need) {
++        uint32_t gcut = 0;
++        int gneed = need;
++        for (int p = 0; p < 4; ++p) {
++            const int shift = 24 - 8 * p;
++            if (tid < 256) hist[tid] = 0;
++            __syncthreads();
++            for (int i = tid; i < M; i += blockDim.x) {
++                if (s_gb[i] >= 0 && s_key[i] == cut) {
++                    const uint32_t gk = ~static_cast<uint32_t>(s_gb[i]);
++                    if (p == 0 || (gk >> (shift + 8)) == (gcut >> (shift + 8))) {
++                        atomicAdd(&hist[(gk >> shift) & 0xFF], 1);
++                    }
++                }
++            }
++            __syncthreads();
++            if (tid < 32) fn_qsa_bin_cut(hist, gneed, gcut, shift, &cut_s, &need_s);
++            __syncthreads();
++            gcut = cut_s;
++            gneed = need_s;
++            __syncthreads();
++        }
++        inv_gb_cut = gcut;
++    }
++
++    for (int i = tid; i < M; i += blockDim.x) {
++        const int gb = s_gb[i];
++        if (gb >= 0) {
++            const uint32_t k = s_key[i];
++            const bool ok = (k > cut) || (k == cut && (~static_cast<uint32_t>(gb) >= inv_gb_cut));
++            if (ok) {
++                const int pos = atomicAdd(&out_cnt_s, 1);
++                if (pos < top) chosen[pos] = gb;
++            }
++        }
++    }
++    if (tid < 512 && tid >= top) chosen[tid] = 0x7fffffff;
++    __syncthreads();
++
++    for (int k = 2; k <= 512; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            if (tid < 512) {
++                const int ixj = tid ^ j;
++                if (ixj > tid) {
++                    const int a = chosen[tid];
++                    const int b = chosen[ixj];
++                    const bool asc = ((tid & k) == 0);
++                    if (asc ? (a > b) : (a < b)) {
++                        chosen[tid] = b;
++                        chosen[ixj] = a;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    int* out = ids + static_cast<long long>(r) * idw;
++    for (int at = tid; at < top; at += blockDim.x) {
++        const int b = chosen[at];
++        if (ratio == 4) {
++            *reinterpret_cast<int4*>(out + at * 4) = make_int4(b * 4, b * 4 + 1, b * 4 + 2, b * 4 + 3);
++        } else {
++            for (int j = 0; j < ratio; ++j) out[at * ratio + j] = b * ratio + j;
++        }
++    }
++    if (tid < ratio) {
++        const int tail = ratio * complete + tid;
++        if (tail < end) out[top * ratio + tid] = tail;
++    }
++    if (tid == 0) {
++        nkr[r] = top * ratio + end - ratio * complete;
++        spr[r] = 1;
++    }
++}
++
++// Distributed QSA stage 2 (prefill gather-to-R0): merge world * top pairs, emit local ids/nkr/spr,
++// and simultaneously emit packed block IDs (u16 when use_u16!=0, else u32) for compact broadcast to peers.
++extern "C" __global__ void __launch_bounds__(1024) fn_qsa_merge_topk_pack(
++    const uint2* __restrict__ gather_buf,
++    const int* __restrict__ pos0,
++    int* __restrict__ ids,
++    int* __restrict__ nkr,
++    int* __restrict__ spr,
++    void* __restrict__ pack_out,
++    int use_u16,
++    int world, int R, int row_off, int idw, int top, int ratio) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++    const int end = *pos0 + row_off + r + 1;
++    const int complete = end / ratio;
++    const int pstride = top + 4;
++    if (complete <= top) {
++        if (tid == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++            if (use_u16) reinterpret_cast<unsigned short*>(pack_out)[static_cast<size_t>(r) * pstride] = 0;
++            else reinterpret_cast<int*>(pack_out)[static_cast<size_t>(r) * pstride] = 0;
++        }
++        return;
++    }
++
++    __shared__ uint32_t s_key[2048];
++    __shared__ int s_gb[2048];
++    __shared__ int chosen[512];
++    __shared__ int hist[256];
++    __shared__ uint32_t cut_s;
++    __shared__ int need_s;
++    __shared__ int eq_total_s;
++    __shared__ int out_cnt_s;
++
++    const int M = world * top;
++    for (int i = tid; i < M; i += blockDim.x) {
++        const int p = i / top;
++        const int j = i - p * top;
++        const uint2 pair = gather_buf[(static_cast<size_t>(p) * static_cast<size_t>(R) + static_cast<size_t>(r)) * static_cast<size_t>(top) + j];
++        s_key[i] = pair.x;
++        s_gb[i] = static_cast<int>(pair.y);
++    }
++    __syncthreads();
++
++    uint32_t cut = 0;
++    int need = top;
++    for (int p = 0; p < 4; ++p) {
++        const int shift = 24 - 8 * p;
++        if (tid < 256) hist[tid] = 0;
++        __syncthreads();
++        for (int i = tid; i < M; i += blockDim.x) {
++            if (s_gb[i] >= 0) {
++                const uint32_t k = s_key[i];
++                if (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8))) {
++                    atomicAdd(&hist[(k >> shift) & 0xFF], 1);
++                }
++            }
++        }
++        __syncthreads();
++        if (tid < 32) fn_qsa_bin_cut(hist, need, cut, shift, &cut_s, &need_s);
++        __syncthreads();
++        cut = cut_s;
++        need = need_s;
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        eq_total_s = 0;
++        out_cnt_s = 0;
++    }
++    __syncthreads();
++    int my_eq = 0;
++    for (int i = tid; i < M; i += blockDim.x) {
++        if (s_gb[i] >= 0 && s_key[i] == cut) ++my_eq;
++    }
++    if (my_eq > 0) atomicAdd(&eq_total_s, my_eq);
++    __syncthreads();
++
++    uint32_t inv_gb_cut = 0u;
++    if (eq_total_s > need) {
++        uint32_t gcut = 0;
++        int gneed = need;
++        for (int p = 0; p < 4; ++p) {
++            const int shift = 24 - 8 * p;
++            if (tid < 256) hist[tid] = 0;
++            __syncthreads();
++            for (int i = tid; i < M; i += blockDim.x) {
++                if (s_gb[i] >= 0 && s_key[i] == cut) {
++                    const uint32_t gk = ~static_cast<uint32_t>(s_gb[i]);
++                    if (p == 0 || (gk >> (shift + 8)) == (gcut >> (shift + 8))) {
++                        atomicAdd(&hist[(gk >> shift) & 0xFF], 1);
++                    }
++                }
++            }
++            __syncthreads();
++            if (tid < 32) fn_qsa_bin_cut(hist, gneed, gcut, shift, &cut_s, &need_s);
++            __syncthreads();
++            gcut = cut_s;
++            gneed = need_s;
++            __syncthreads();
++        }
++        inv_gb_cut = gcut;
++    }
++
++    for (int i = tid; i < M; i += blockDim.x) {
++        const int gb = s_gb[i];
++        if (gb >= 0) {
++            const uint32_t k = s_key[i];
++            const bool ok = (k > cut) || (k == cut && (~static_cast<uint32_t>(gb) >= inv_gb_cut));
++            if (ok) {
++                const int pos = atomicAdd(&out_cnt_s, 1);
++                if (pos < top) chosen[pos] = gb;
++            }
++        }
++    }
++    if (tid < 512 && tid >= top) chosen[tid] = 0x7fffffff;
++    __syncthreads();
++
++    for (int k = 2; k <= 512; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            if (tid < 512) {
++                const int ixj = tid ^ j;
++                if (ixj > tid) {
++                    const int a = chosen[tid];
++                    const int b = chosen[ixj];
++                    const bool asc = ((tid & k) == 0);
++                    if (asc ? (a > b) : (a < b)) {
++                        chosen[tid] = b;
++                        chosen[ixj] = a;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    int* out = ids + static_cast<long long>(r) * idw;
++    if (use_u16) {
++        unsigned short* pout = reinterpret_cast<unsigned short*>(pack_out) + static_cast<size_t>(r) * pstride;
++        if (tid == 0) pout[0] = 1;
++        for (int at = tid; at < top; at += blockDim.x) {
++            const int b = chosen[at];
++            pout[1 + at] = static_cast<unsigned short>(b);
++            if (ratio == 4) *reinterpret_cast<int4*>(out + at * 4) = make_int4(b * 4, b * 4 + 1, b * 4 + 2, b * 4 + 3);
++            else for (int j = 0; j < ratio; ++j) out[at * ratio + j] = b * ratio + j;
++        }
++    } else {
++        int* pout = reinterpret_cast<int*>(pack_out) + static_cast<size_t>(r) * pstride;
++        if (tid == 0) pout[0] = 1;
++        for (int at = tid; at < top; at += blockDim.x) {
++            const int b = chosen[at];
++            pout[1 + at] = b;
++            if (ratio == 4) *reinterpret_cast<int4*>(out + at * 4) = make_int4(b * 4, b * 4 + 1, b * 4 + 2, b * 4 + 3);
++            else for (int j = 0; j < ratio; ++j) out[at * ratio + j] = b * ratio + j;
++        }
++    }
++    if (tid < ratio) {
++        const int tail = ratio * complete + tid;
++        if (tail < end) out[top * ratio + tid] = tail;
++    }
++    if (tid == 0) {
++        nkr[r] = top * ratio + end - ratio * complete;
++        spr[r] = 1;
++    }
++}
++
++// Expand packed u16 or u32 block IDs received from rank 0 into local ids / nkr / spr.
++extern "C" __global__ void __launch_bounds__(256) fn_qsa_unpack_blocks(
++    const void* __restrict__ pack_in,
++    const int* __restrict__ pos0,
++    int* __restrict__ ids,
++    int* __restrict__ nkr,
++    int* __restrict__ spr,
++    int use_u16, int R, int row_off, int idw, int top, int ratio) {
++    flashnext_pdl::enter();
++    const int r = blockIdx.x, t = threadIdx.x;
++    if (r >= R) return;
++    const int end = pos0[0] + row_off + r + 1;
++    const int comp = end / ratio;
++    const int pstride = top + 4;
++    const int is_sp = use_u16
++        ? static_cast<int>(reinterpret_cast<const unsigned short*>(pack_in)[static_cast<size_t>(r) * pstride])
++        : reinterpret_cast<const int*>(pack_in)[static_cast<size_t>(r) * pstride];
++    if (is_sp == 0) {
++        if (t == 0) {
++            nkr[r] = end;
++            spr[r] = 0;
++        }
++        return;
++    }
++    int* row_ids = ids + static_cast<size_t>(r) * static_cast<size_t>(idw);
++    if (use_u16) {
++        const unsigned short* pin = reinterpret_cast<const unsigned short*>(pack_in) + static_cast<size_t>(r) * pstride;
++        for (int j = t; j < top; j += blockDim.x) {
++            const int base = static_cast<int>(pin[1 + j]) * ratio;
++            if (ratio == 4) *reinterpret_cast<int4*>(row_ids + j * 4) = make_int4(base, base + 1, base + 2, base + 3);
++            else for (int u = 0; u < ratio; ++u) row_ids[j * ratio + u] = base + u;
++        }
++    } else {
++        const int* pin = reinterpret_cast<const int*>(pack_in) + static_cast<size_t>(r) * pstride;
++        for (int j = t; j < top; j += blockDim.x) {
++            const int base = pin[1 + j] * ratio;
++            if (ratio == 4) *reinterpret_cast<int4*>(row_ids + j * 4) = make_int4(base, base + 1, base + 2, base + 3);
++            else for (int u = 0; u < ratio; ++u) row_ids[j * ratio + u] = base + u;
++        }
++    }
++    if (t < ratio) {
++        const int tail = ratio * comp + t;
++        if (tail < end) row_ids[top * ratio + t] = tail;
++    }
++    if (t == 0) {
++        nkr[r] = top * ratio + end - ratio * comp;
++        spr[r] = 1;
++    }
++}
++
++
++
+ // Training or a live pocket requests the ordered FP32 expert sum.
+ extern "C" __global__ void fn_moe_sum(const float* y, const float* wts, float* out,
+                                       int d, int slots) { flashnext_pdl::enter();
+diff --git a/zig/kernels/cuda/flashnext_pages.cuh b/zig/kernels/cuda/flashnext_pages.cuh
+index b25aed86..798dfa95 100644
+--- a/zig/kernels/cuda/flashnext_pages.cuh
++++ b/zig/kernels/cuda/flashnext_pages.cuh
+@@ -5,7 +5,72 @@ struct Pg {
+     int ptok;       // positions a page holds, a multiple of four: no pooled block straddles two
+ };
+ 
++// Local page entry for distributed multi-GPU QSA scoring (sorted by global_page ascending).
++struct LocalPage {
++    int global_page;  // logical page index in the stream's page table
++    int local_id;     // physical page index in this rank's idx_arenas[r]
++};
++
++// Indexer page table descriptor supporting both legacy single-rank (rank_shift==0)
++// and unified multi-GPU UVA P2P pooling (rank_shift==1 for TP2, rank_shift==2 for TP4).
++// High nibble of rank_shift ((rank_shift >> 4) & 0xF) optionally carries an owner filter:
++// 0 = no filter (write/read any rank via UVA); 1..4 = local rank (filter - 1) only.
++struct IdxPg {
++    const int* pt;                 // page table (encoded id when shift > 0: rank = id & ((1<<rs)-1), local = id >> rs)
++    long long ps;                  // bf16 elements per page
++    int ptok;                      // positions per page
++    int rank_shift;                // low nibble: 0 legacy, 1 TP2, 2 TP4; high nibble: 0 none, 1..4 rank+1 filter
++    long long pooled_off;          // bf16 element offset from IKC to POOLED within a page's layer slice
++    unsigned long long bases[4];   // per-rank idx_arenas[r] + qi * idx_layer_bytes
++};
++
++__device__ __forceinline__ int idx_pg_shift(const IdxPg& pg) {
++    return pg.rank_shift & 0xF;
++}
++
++__device__ __forceinline__ int idx_pg_owner_filter(const IdxPg& pg) {
++    return (pg.rank_shift >> 4) & 0xF;
++}
++
++__device__ __forceinline__ bool idx_pg_skip(const IdxPg& pg, int page_idx) {
++    const int filter = idx_pg_owner_filter(pg);
++    if (filter == 0) return false;
++    const int rs = idx_pg_shift(pg);
++    if (rs == 0) return false;
++    const int raw = pg.pt[page_idx];
++    const int r = raw & ((1 << rs) - 1);
++    return r != (filter - 1);
++}
++
+ // Row p's element in a paged cache of `row`-element rows, `per` rows a page: its page's start, then its own row.
+ __device__ __forceinline__ long long page_row(const Pg& pg, int p, int per, int row) {
+     return static_cast<long long>(pg.pt[p / per]) * pg.ps + static_cast<long long>(p % per) * row;
+ }
++
++__device__ __forceinline__ __nv_bfloat16* idx_page_ptr_mut(
++    __nv_bfloat16* fallback_base, const IdxPg& pg, int p, int per, int row, long long field_off_elems) {
++    const int raw = pg.pt[p / per];
++    const long long in_page = static_cast<long long>(p % per) * row;
++    const int rs = idx_pg_shift(pg);
++    if (rs == 0) {
++        return fallback_base + static_cast<long long>(raw) * pg.ps + in_page;
++    }
++    const int r = raw & ((1 << rs) - 1);
++    const int local_id = raw >> rs;
++    __nv_bfloat16* base = reinterpret_cast<__nv_bfloat16*>(pg.bases[r]) + field_off_elems;
++    return base + static_cast<long long>(local_id) * pg.ps + in_page;
++}
++
++__device__ __forceinline__ const __nv_bfloat16* idx_page_ptr(
++    const __nv_bfloat16* fallback_base, const IdxPg& pg, int p, int per, int row, long long field_off_elems) {
++    const int raw = pg.pt[p / per];
++    const long long in_page = static_cast<long long>(p % per) * row;
++    const int rs = idx_pg_shift(pg);
++    if (rs == 0) {
++        return fallback_base + static_cast<long long>(raw) * pg.ps + in_page;
++    }
++    const int r = raw & ((1 << rs) - 1);
++    const int local_id = raw >> rs;
++    const __nv_bfloat16* base = reinterpret_cast<const __nv_bfloat16*>(pg.bases[r]) + field_off_elems;
++    return base + static_cast<long long>(local_id) * pg.ps + in_page;
++}
+diff --git a/zig/kernels/cuda/flashnext_qsa_tile.cuh b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+index 50e8ad4c..23a6403a 100644
+--- a/zig/kernels/cuda/flashnext_qsa_tile.cuh
++++ b/zig/kernels/cuda/flashnext_qsa_tile.cuh
+@@ -20,7 +20,7 @@ template <int R, int HI, bool PAGED>
+ __device__ __forceinline__ void scores_body(const __nv_bfloat16* IQ,
+                                             const __nv_bfloat16* POOLED, const int* POS0,
+                                             float* SC, int NB, int RATIO, int TOP, int rows,
+-                                            const Pg& pg) {
++                                            const IdxPg& pg) {
+     __shared__ float4 qs[R][HI][DI / 4];
+     const int r0 = blockIdx.x * R, b = blockIdx.y * 256 + threadIdx.x;
+     const int pos0 = POS0[0];
+@@ -36,7 +36,7 @@ __device__ __forceinline__ void scores_body(const __nv_bfloat16* IQ,
+     __syncthreads();
+     if (b >= cmax) return;
+     Stack st[R][HI];
+-    const __nv_bfloat16* kb = POOLED + (PAGED ? page_row(pg, b, pg.ptok / RATIO, DI) : static_cast<long long>(b) * DI);
++    const __nv_bfloat16* kb = PAGED ? idx_page_ptr(POOLED, pg, b, pg.ptok / RATIO, DI, pg.pooled_off) : (POOLED + static_cast<long long>(b) * DI);
+ #pragma unroll
+     for (int half = 0; half < 2; ++half) {
+         float k[16][4];                                   // the 16 lanes l (bit 0 == half) a half's leaves read
+@@ -82,6 +82,6 @@ template <int R, int HI>
+ __global__ void __launch_bounds__(256) scores(const __nv_bfloat16* IQ,
+                                               const __nv_bfloat16* POOLED, const int* POS0,
+                                               float* SC, int NB, int RATIO, int TOP, int rows) { flashnext_pdl::enter();
+-    scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, Pg{});
++    scores_body<R, HI, false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, IdxPg{});
+ }
+ }  // namespace qsa_tile
 diff --git a/zig/src/families/flashnext/forward_graph.zig b/zig/src/families/flashnext/forward_graph.zig
 index 152d641e..8dc61151 100644
 --- a/zig/src/families/flashnext/forward_graph.zig

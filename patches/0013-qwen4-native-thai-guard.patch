@@ -1,11 +1,11 @@
-# Native ThaiGuardV2.2 CUDA logits penalty kernel and state machine
+# Native ThaiGuardV2.3 CUDA logits penalty kernel, state machine, and batched sampling
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Adds tf_thai_guard_rows CUDA penalty kernel, MTP-exact ThaiGuardV2.2 state machine (strict/tech/code Thai + foreign-script guard), and cuda_draw hook.
-# Files (3): zig/kernels/cuda/sample_penalties.cuh, zig/src/families/qwen4/thai_guard.zig, zig/src/families/qwen4/cuda_draw.zig
+# Scope: Adds tf_thai_guard_rows CUDA penalty kernel, MTP-exact ThaiGuardV2.3 state machine (strict/tech/code Thai, <tool_response>-skipping backward user scan, dynamic foreign-script guard), and batched multi-row GPU sampling (drawBatchSampled).
+# Files (3): zig/kernels/cuda/sample_penalties.cuh, zig/src/families/qwen4/cuda_draw.zig, zig/src/families/qwen4/thai_guard.zig
 
 diff --git a/zig/kernels/cuda/sample_penalties.cuh b/zig/kernels/cuda/sample_penalties.cuh
 index 102a29c1..73beeaf0 100644
@@ -44,10 +44,10 @@ index 102a29c1..73beeaf0 100644
 +    }
 +}
 diff --git a/zig/src/families/qwen4/cuda_draw.zig b/zig/src/families/qwen4/cuda_draw.zig
-index 8c98d7bb..b6752d86 100644
+index 8c98d7bb..dd93a060 100644
 --- a/zig/src/families/qwen4/cuda_draw.zig
 +++ b/zig/src/families/qwen4/cuda_draw.zig
-@@ -4,12 +4,14 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -4,12 +4,17 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
      const Tensor = @import("arena.zig").Arena(B).Tensor;
      return struct {
          const Self = @This();
@@ -59,10 +59,13 @@ index 8c98d7bb..b6752d86 100644
          output: B.Buffer = undefined,
          meta: B.Buffer = undefined,
 +        slice_scratch: ?B.Buffer = null,
++        h_tg_masks: ?[*]u8 = null,
++        h_rules: ?[*]C.sample.Rule = null,
++        h_pos: ?[*]i32 = null,
          sample: C.Module = undefined,
          argmax: C.Module = undefined,
          modules: usize = 0,
-@@ -17,10 +19,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -17,10 +22,18 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
          draws: C.sample.Draws = undefined,
          greedy: C.Function = undefined,
          mask: C.Function = undefined,
@@ -83,7 +86,7 @@ index 8c98d7bb..b6752d86 100644
          }
          pub fn load(b: *B, vocab: usize, rows: usize, streams: usize, sample: []const u8, argmax: []const u8) !Self {
              _ = try bytes(vocab, rows, streams);
-@@ -34,15 +44,68 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -34,15 +47,88 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              out.draws = try C.sample.Draws.resolve(out.sample);
              if (out.draws.draw_rows_fn == null) return error.Qwen4DrawRowsMissing;
              out.mask = try out.sample.function("tf_grammar_mask");
@@ -96,6 +99,14 @@ index 8c98d7bb..b6752d86 100644
              out.buffers = 2;
 +            if (out.draws.slices != null) {
 +                out.slice_scratch = try b.allocate(rows * C.sample.Draws.row_scratch);
++            }
++            var h_rules_raw: ?*anyopaque = null;
++            if (b.driver.api.cuMemHostAlloc(&h_rules_raw, rows * @sizeOf(C.sample.Rule), C.abi.host_alloc_portable) == C.abi.success) {
++                out.h_rules = @ptrCast(@alignCast(h_rules_raw.?));
++            }
++            var h_pos_raw: ?*anyopaque = null;
++            if (b.driver.api.cuMemHostAlloc(&h_pos_raw, rows * 4, C.abi.host_alloc_portable) == C.abi.success) {
++                out.h_pos = @ptrCast(@alignCast(h_pos_raw.?));
 +            }
              return out;
          }
@@ -113,10 +124,14 @@ index 8c98d7bb..b6752d86 100644
 +            errdefer d.backend.release(tables_buf);
 +            const masks_buf = try d.backend.allocate(d.rows);
 +            errdefer d.backend.release(masks_buf);
++            var h_tg_raw: ?*anyopaque = null;
++            if (d.backend.driver.api.cuMemHostAlloc(&h_tg_raw, d.rows, C.abi.host_alloc_portable) == C.abi.success) {
++                d.h_tg_masks = @ptrCast(h_tg_raw.?);
++            }
 +            d.thai_guard = loaded.guard;
 +            d.tg_tables = tables_buf;
 +            d.tg_masks = masks_buf;
-+            std.log.info("Qwen4 ThaiGuardV2.2: ON (glued={d}, strict={d}, bare_br={d}, third={d}, first={d}, foreign={d})", .{
++            std.log.info("Qwen4 ThaiGuardV2.3: ON (glued={d}, strict={d}, bare_br={d}, third={d}, first={d}, foreign={d})", .{
 +                loaded.counts[0], loaded.counts[1], loaded.counts[2], loaded.counts[3], loaded.counts[4], loaded.counts[5],
 +            });
 +        }
@@ -133,7 +148,12 @@ index 8c98d7bb..b6752d86 100644
 +            };
 +            if (!any) return;
 +            try d.backend.enter();
-+            try d.backend.write(d.tg_masks.?, 0, masks);
++            if (d.h_tg_masks) |hm| {
++                @memcpy(hm[0..masks.len], masks);
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.tg_masks.?.ptr, @ptrCast(hm), masks.len, d.backend.stream.handle), "cuMemcpyHtoDAsync_tg_masks");
++            } else {
++                try d.backend.write(d.tg_masks.?, 0, masks);
++            }
 +            const ptr = try logits.buffer.at(logits.offset);
 +            var args: C.Args = .{};
 +            args.add(ptr);
@@ -145,6 +165,9 @@ index 8c98d7bb..b6752d86 100644
 +            try C.launch.launch(d.tg_fn.?, .{ .grid = .{ .x = gx, .y = @intCast(masks.len) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
 +        }
          pub fn deinitDrained(d: *Self) void {
++            if (d.h_pos) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
++            if (d.h_rules) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
++            if (d.h_tg_masks) |p| _ = d.backend.driver.api.cuMemFreeHost(@ptrCast(p));
 +            if (d.tg_masks) |m| d.backend.release(m);
 +            if (d.tg_tables) |t| d.backend.release(t);
 +            if (d.thai_guard) |*tg| tg.deinit();
@@ -152,7 +175,7 @@ index 8c98d7bb..b6752d86 100644
              if (d.buffers == 2) d.backend.release(d.output);
              if (d.buffers > 0) d.backend.release(d.meta);
              if (d.modules == 2) d.argmax.unload();
-@@ -59,7 +122,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -59,7 +145,7 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
              if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
              if (bits.len != 0 and bits.len != n * d.words) return error.Qwen4DrawMask;
              try @import("draw_inputs.zig").check(d.vocab, positions, sampling, bits);
@@ -161,34 +184,85 @@ index 8c98d7bb..b6752d86 100644
              for (positions, 0..) |p, i| {
                  if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
                  pos[i] = @intCast(p - 1);
-@@ -78,11 +141,11 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+@@ -78,11 +164,25 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
                  try C.launch.launch(d.mask, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
              }
              if (C.sample.ruleFor(sampling)) |rule| {
 -                const rules: [128]C.sample.Rule = @splat(rule);
-+                const rules: [1024]C.sample.Rule = @splat(rule);
-                 try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
-                 const off = d.rows * @sizeOf(C.sample.Rule);
-                 try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
+-                try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules[0..n]));
+-                const off = d.rows * @sizeOf(C.sample.Rule);
+-                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos[0..n]));
 -                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, null);
-+                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
++                const raw_row = offset / 4;
++                const row_off = if (raw_row + n <= d.rows) raw_row else 0;
++                const rule_off = row_off * @sizeOf(C.sample.Rule);
++                const pos_off = d.rows * @sizeOf(C.sample.Rule) + row_off * 4;
++                if (d.h_rules != null and d.h_pos != null) {
++                    const hr = d.h_rules.? + row_off;
++                    const hp = d.h_pos.? + row_off;
++                    for (0..n) |i| {
++                        hr[i] = rule;
++                        hp[i] = pos[i];
++                    }
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(rule_off), @ptrCast(hr), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_rules");
++                    try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(pos_off), @ptrCast(hp), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_pos");
++                } else {
++                    const rules: [1024]C.sample.Rule = @splat(rule);
++                    try d.backend.write(d.meta, rule_off, std.mem.sliceAsBytes(rules[0..n]));
++                    try d.backend.write(d.meta, pos_off, std.mem.sliceAsBytes(pos[0..n]));
++                }
++                try d.draws.drawRows(d.backend.stream, ptr, d.vocab, try d.meta.at(rule_off), try d.meta.at(pos_off), output, n, if (d.slice_scratch) |s| s.ptr else null);
              } else {
                  var args: C.Args = .{};
                  args.add(ptr);
+@@ -94,6 +194,33 @@ pub fn Drawer(comptime C: type, comptime L: type, comptime B: type) type {
+                 try C.launch.launch(d.greedy, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, d.backend.stream, &args);
+             }
+         }
++        /// Batched non-greedy draw across multiple unmasked windows in a single drawRows kernel launch.
++        pub fn drawBatchSampled(d: *Self, logits: Tensor, offset: usize, positions: []const u64, row_samplings: []const L.Sampling) !void {
++            const n = positions.len;
++            if (n == 0 or n != row_samplings.len or n > d.rows or logits.rows != n or logits.width != d.vocab or logits.kind != .bf16 or offset % 4 != 0 or offset > d.output.len or n * 4 > d.output.len - offset) return error.Qwen4DrawShape;
++            if (logits.buffer.d != d.backend.driver or logits.offset > logits.buffer.len or try logits.bytes() > logits.buffer.len - logits.offset) return error.Qwen4DrawBuffer;
++            var pos_stack: [1024]i32 = undefined;
++            var rules_stack: [1024]C.sample.Rule = undefined;
++            const pos_dst: []i32 = if (d.h_pos) |hp| hp[0..n] else pos_stack[0..n];
++            const rules_dst: []C.sample.Rule = if (d.h_rules) |hr| hr[0..n] else rules_stack[0..n];
++            for (positions, row_samplings, 0..) |p, samp, i| {
++                if (p == 0 or p > std.math.maxInt(i32)) return error.Qwen4DrawPosition;
++                pos_dst[i] = @intCast(p - 1);
++                rules_dst[i] = if (samp.temperature > 0) C.sample.rule(samp) else return error.Qwen4DrawShape;
++            }
++            try d.backend.enter();
++            const ptr = try logits.buffer.at(logits.offset);
++            const output = try d.output.at(offset);
++            const off = d.rows * @sizeOf(C.sample.Rule);
++            if (d.h_rules != null and d.h_pos != null) {
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(d.meta.ptr, @ptrCast(d.h_rules.?), n * @sizeOf(C.sample.Rule), d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_rules");
++                try d.backend.driver.check(d.backend.driver.api.cuMemcpyHtoDAsync_v2(try d.meta.at(off), @ptrCast(d.h_pos.?), n * 4, d.backend.stream.handle), "cuMemcpyHtoDAsync_batch_pos");
++            } else {
++                try d.backend.write(d.meta, 0, std.mem.sliceAsBytes(rules_dst));
++                try d.backend.write(d.meta, off, std.mem.sliceAsBytes(pos_dst));
++            }
++            try d.draws.drawRows(d.backend.stream, ptr, d.vocab, d.meta.ptr, try d.meta.at(off), output, n, if (d.slice_scratch) |s| s.ptr else null);
++        }
+         pub fn read(d: *Self, offset: usize, out: []u32) !void {
+             if (offset % 4 != 0 or offset > d.output.len or out.len * 4 > d.output.len - offset) return error.Qwen4DrawBuffer;
+             try d.backend.drain();
 diff --git a/zig/src/families/qwen4/thai_guard.zig b/zig/src/families/qwen4/thai_guard.zig
 new file mode 100644
-index 00000000..406eaeda
+index 00000000..bf0b8da8
 --- /dev/null
 +++ b/zig/src/families/qwen4/thai_guard.zig
-@@ -0,0 +1,672 @@
-+//! Native ThaiGuardV2.2 logits processor for Qwen4 CUDA serving:
-+//! - Parses ONLY the last user turn (<|im_start|>user\n ... <|im_end|>) so English system prompts/tool schemas do not disable Thai guards.
-+//! - Tool-call safe: disables all penalties inside <tool_call>...</tool_call>.
+@@ -0,0 +1,790 @@
++//! Native ThaiGuardV2.3 logits processor for Qwen4 CUDA serving:
++//! - Parses ONLY the last real user turn (<|im_start|>user\n ... <|im_end|>), skipping <tool_response> blocks and scanning backwards across full prompt context so long tool outputs or system prompts do not disable Thai guards.
++//! - Tool-call safe: disables all penalties inside <tool_call>...</tool_call>; after a <tool_response>, downgrades strict_thai to English-tech-safe tech_thai while keeping foreign_script active.
 +//! - Four coordinated rules:
 +//!   1. glued (-12.0 / -8.0): after a token ending with a Thai char, penalize tokens starting with ASCII alpha or _alpha.
-+//!   2. strict_thai (-4.5 / -1.5 / -8.0 / -10.0 / first -4.0): pure-Thai user turns after </think>.
-+//!   3. tech_thai (-10.0 3rd-lang, -8.0 hard-bridge Latin, -8.0 non-ASCII Latin): Thai-majority technical turns after </think>.
-+//!   4. foreign_script (-10.0 CJK/Kana/Hangul/Cyrillic): ANY Thai user turn (including tech_thai and code_thai) unless the user asks for or writes foreign scripts; active in both thinking and answer phases (off in <tool_call>).
++//!   2. strict_thai (-4.5 / -1.5 / -8.0 / -10.0 / first -4.0): pure-Thai user turns after </think> (not immediately after <tool_response>).
++//!   3. tech_thai (-10.0 3rd-lang, -8.0 hard-bridge Latin, -8.0 non-ASCII Latin): Thai-majority technical turns (or pure-Thai turns resuming after <tool_response>) after </think>.
++//!   4. foreign_script (-10.0 CJK/Kana/Hangul/Cyrillic): ANY Thai user turn (including tech_thai and code_thai) unless the user asks for or writes foreign scripts; also activates dynamically once the model emits >= 2 Thai tokens outside <tool_call> on non-exempt prompts (e.g. English agent/tool turns answered in Thai).
 +const std = @import("std");
 +
 +pub const num_tables: usize = 6;
@@ -211,6 +285,8 @@ index 00000000..406eaeda
 +    strict_thai: bool = false,
 +    tech_thai: bool = false,
 +    foreign_guard: bool = false,
++    exempt_script: bool = false,
++    thai_out_count: u8 = 0,
 +    answer: bool = false,
 +    in_thai: bool = false,
 +    seen_content: bool = false,
@@ -449,6 +525,7 @@ index 00000000..406eaeda
 +    nl_tok: u32 = 198,
 +    tool_call_start: u32 = 248058,
 +    tool_call_end: u32 = 248059,
++    tool_response_start: u32 = 248066,
 +    think_end: u32 = 248069,
 +    first_added: u32 = 248044,
 +
@@ -518,6 +595,7 @@ index 00000000..406eaeda
 +                    if (std.mem.eql(u8, c, "<|im_end|>")) tg.im_end = id;
 +                    if (std.mem.eql(u8, c, "<tool_call>")) tg.tool_call_start = id;
 +                    if (std.mem.eql(u8, c, "</tool_call>")) tg.tool_call_end = id;
++                    if (std.mem.eql(u8, c, "<tool_response>")) tg.tool_response_start = id;
 +                    if (std.mem.eql(u8, c, "</think>")) tg.think_end = id;
 +                }
 +                if (min_added != std.math.maxInt(u32)) tg.first_added = min_added;
@@ -673,47 +751,61 @@ index 00000000..406eaeda
 +        return .{ .guard = tg, .tables = tables, .counts = counts };
 +    }
 +
-+    fn extractLastUserSpan(tg: *const ThaiGuard, toks: []const u32) []const u32 {
-+        var last_start: ?usize = null;
++    const UserSpan = struct {
++        tokens: []const u32,
++        skipped_tool_response: bool = false,
++    };
++
++    fn extractLastUserSpan(tg: *const ThaiGuard, toks: []const u32) UserSpan {
++        var saw_any_user = false;
++        var skipped_tool = false;
 +        if (toks.len >= 2) {
-+            for (0..toks.len - 1) |i| {
-+                if (toks[i] == tg.im_start and toks[i + 1] == tg.user_tok) last_start = i;
++            var i: usize = toks.len - 1;
++            while (i > 0) {
++                i -= 1;
++                if (toks[i] == tg.im_start and toks[i + 1] == tg.user_tok) {
++                    saw_any_user = true;
++                    var body_start = i + 2;
++                    while (body_start < toks.len and toks[body_start] == tg.nl_tok) body_start += 1;
++                    var body_end = toks.len;
++                    for (body_start..toks.len) |j| {
++                        if (toks[j] == tg.im_end) {
++                            body_end = j;
++                            break;
++                        }
++                    }
++                    if (body_start < body_end and toks[body_start] == tg.tool_response_start) {
++                        skipped_tool = true;
++                        continue;
++                    }
++                    return .{ .tokens = toks[body_start..body_end], .skipped_tool_response = skipped_tool };
++                }
 +            }
 +        }
-+        const s0 = last_start orelse return toks;
-+        var body_start = s0 + 2;
-+        if (body_start < toks.len and toks[body_start] == tg.nl_tok) body_start += 1;
-+        var body_end = toks.len;
-+        for (body_start..toks.len) |i| {
-+            if (toks[i] == tg.im_end) {
-+                body_end = i;
-+                break;
-+            }
++        if (saw_any_user) {
++            return .{ .tokens = &.{}, .skipped_tool_response = skipped_tool };
 +        }
-+        return toks[body_start..body_end];
++        const win_start = if (toks.len > 4096) toks.len - 4096 else 0;
++        return .{ .tokens = toks[win_start..], .skipped_tool_response = false };
 +    }
 +
-+    pub fn initStream(tg: *const ThaiGuard, prompt: []const u32) StreamState {
-+        var st: StreamState = .{};
-+        if (prompt.len == 0) return st;
-+        const win_start = if (prompt.len > 4096) prompt.len - 4096 else 0;
-+        const slice = prompt[win_start..];
-+        const user_toks = tg.extractLastUserSpan(slice);
-+
-+        var n_thai: usize = 0;
-+        var n_latin: usize = 0;
-+        var has_exempt_code = false;
-+        var has_exempt_script = false;
-+
++    fn scanSpanChunk(
++        tg: *const ThaiGuard,
++        chunk: []const u32,
++        n_thai: *usize,
++        n_latin: *usize,
++        has_exempt_code: *bool,
++        has_exempt_script: *bool,
++    ) void {
 +        var text_buf: [8192]u8 = undefined;
 +        var text_len: usize = 0;
-+        for (user_toks) |tid| {
++        for (chunk) |tid| {
 +            if (tid < tg.vocab) {
 +                const f = tg.flags[tid];
-+                if ((f & flag_has_thai) != 0) n_thai += 1;
-+                if ((f & flag_has_latin) != 0) n_latin += 1;
-+                if ((f & flag_exempt_code) != 0) has_exempt_code = true;
-+                if ((f & flag_exempt_script) != 0) has_exempt_script = true;
++                if ((f & flag_has_thai) != 0) n_thai.* += 1;
++                if ((f & flag_has_latin) != 0) n_latin.* += 1;
++                if ((f & flag_exempt_code) != 0) has_exempt_code.* = true;
++                if ((f & flag_exempt_script) != 0) has_exempt_script.* = true;
 +
 +                const s_off = tg.tok_off[tid];
 +                const e_off = tg.tok_off[tid + 1];
@@ -721,8 +813,8 @@ index 00000000..406eaeda
 +                if (tlen > 0) {
 +                    if (text_len + tlen > text_buf.len) {
 +                        const lower_text = text_buf[0..text_len];
-+                        if (!has_exempt_code and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code = true;
-+                        if (!has_exempt_script and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script = true;
++                        if (!has_exempt_code.* and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code.* = true;
++                        if (!has_exempt_script.* and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script.* = true;
 +                        const keep: usize = @min(text_len, 64);
 +                        std.mem.copyForwards(u8, text_buf[0..keep], text_buf[text_len - keep .. text_len]);
 +                        text_len = keep;
@@ -739,23 +831,47 @@ index 00000000..406eaeda
 +        }
 +        if (text_len > 0) {
 +            const lower_text = text_buf[0..text_len];
-+            if (!has_exempt_code and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code = true;
-+            if (!has_exempt_script and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script = true;
++            if (!has_exempt_code.* and containsAnyKeyword(lower_text, &exempt_code_keywords)) has_exempt_code.* = true;
++            if (!has_exempt_script.* and containsAnyKeyword(lower_text, &exempt_script_keywords)) has_exempt_script.* = true;
++        }
++    }
++
++    pub fn initStream(tg: *const ThaiGuard, prompt: []const u32) StreamState {
++        var st: StreamState = .{};
++        if (prompt.len == 0) return st;
++        const user_span = tg.extractLastUserSpan(prompt);
++        const user_toks = user_span.tokens;
++
++        var n_thai: usize = 0;
++        var n_latin: usize = 0;
++        var has_exempt_code = false;
++        var has_exempt_script = false;
++
++        if (user_toks.len <= 4096) {
++            tg.scanSpanChunk(user_toks, &n_thai, &n_latin, &has_exempt_code, &has_exempt_script);
++        } else {
++            tg.scanSpanChunk(user_toks[0..512], &n_thai, &n_latin, &has_exempt_code, &has_exempt_script);
++            tg.scanSpanChunk(user_toks[user_toks.len - 3584 ..], &n_thai, &n_latin, &has_exempt_code, &has_exempt_script);
 +        }
 +
++        st.exempt_script = has_exempt_script;
 +        if (n_thai > 0 and !has_exempt_script) {
 +            st.foreign_guard = true;
 +            if (!has_exempt_code) {
 +                if (n_latin == 0) {
-+                    st.strict_thai = true;
++                    if (user_span.skipped_tool_response) {
++                        st.tech_thai = true;
++                    } else {
++                        st.strict_thai = true;
++                    }
 +                } else if (n_thai > n_latin) {
 +                    st.tech_thai = true;
 +                }
 +            }
 +        }
 +
-+        const tail_start = if (slice.len > 8) slice.len - 8 else 0;
-+        for (slice[tail_start..]) |tid| {
++        const tail_start = if (prompt.len > 8) prompt.len - 8 else 0;
++        for (prompt[tail_start..]) |tid| {
 +            if (tid == tg.think_end) {
 +                st.answer = true;
 +                break;
@@ -771,6 +887,7 @@ index 00000000..406eaeda
 +
 +        const f: u8 = if (prev_tok < tg.vocab) tg.flags[prev_tok] else 0;
 +        const is_et = (f & flag_ends_thai) != 0;
++        const has_thai = (f & flag_has_thai) != 0;
 +        const is_br = (f & flag_is_bridge) != 0;
 +        const is_hbr = (f & flag_is_hard_bridge) != 0;
 +        const prev_thai = st.in_thai;
@@ -784,6 +901,11 @@ index 00000000..406eaeda
 +        if (st.answer and is_content_tok) st.seen_content = true;
 +
 +        if (st.in_tool) return 0;
++
++        if (has_thai and !st.exempt_script and !st.foreign_guard) {
++            if (st.thai_out_count < 255) st.thai_out_count += 1;
++            if (st.thai_out_count >= 2) st.foreign_guard = true;
++        }
 +
 +        var mask: u8 = 0;
 +        if (is_et) mask |= mask_glued;
@@ -811,7 +933,8 @@ index 00000000..406eaeda
 +        \\{"id":26,"content":"<|im_end|>"},
 +        \\{"id":27,"content":"<tool_call>"},
 +        \\{"id":28,"content":"</tool_call>"},
-+        \\{"id":29,"content":"</think>"}
++        \\{"id":29,"content":"</think>"},
++        \\{"id":30,"content":"<tool_response>"}
 +        \\]}
 +    ;
 +    var loaded = try ThaiGuard.loadFromJson(a, mini, 32, .{});
@@ -849,7 +972,76 @@ index 00000000..406eaeda
 +    const mc = tg.step(&s_code, 3);
 +    try t.expect((mc & mask_foreign_script) != 0 and (mc & mask_glued) != 0 and (mc & mask_spaced_strict) == 0);
 +
-+    // 3. bi_zh prompt ("อธิบาย ภาษา จีน"): foreign_guard OFF
-+    const s_zh = tg.initStream(&.{ 25, 1, 2, 6, 7, 8, 26, 29 });
-+    try t.expect(!s_zh.strict_thai and !s_zh.tech_thai and !s_zh.foreign_guard);
++    // 3. bi_zh prompt ("อธิบาย ภาษา จีน"): foreign_guard OFF and stays OFF even when Thai tokens are emitted
++    var s_zh = tg.initStream(&.{ 25, 1, 2, 6, 7, 8, 26, 29 });
++    try t.expect(!s_zh.strict_thai and !s_zh.tech_thai and !s_zh.foreign_guard and s_zh.exempt_script);
++    _ = tg.step(&s_zh, 3);
++    const m_zh = tg.step(&s_zh, 4);
++    try t.expect(!s_zh.foreign_guard and (m_zh & mask_foreign_script) == 0);
++
++    // 4. Thai user turn followed by English <tool_response> (even containing CJK):
++    // skips <tool_response>, keeps foreign_guard ON, downgrades strict_thai -> tech_thai
++    var s_tool = tg.initStream(&.{ 25, 1, 2, 5, 26, 25, 1, 2, 30, 2, 13, 18, 26, 29 });
++    try t.expect(!s_tool.strict_thai and s_tool.tech_thai and s_tool.foreign_guard and !s_tool.exempt_script and s_tool.answer);
++    const m_tool = tg.step(&s_tool, 3);
++    try t.expect((m_tool & mask_foreign_script) != 0 and (m_tool & mask_third_lang) != 0 and (m_tool & mask_spaced_strict) == 0);
++
++    // 5. English agent/user turn (no Thai, not script-exempt) answered in Thai:
++    // foreign_guard starts OFF, stays OFF for English output, activates on 2nd Thai token, pauses inside <tool_call>
++    var s_en_th = tg.initStream(&.{ 25, 1, 2, 14, 15, 26, 29 });
++    try t.expect(!s_en_th.foreign_guard and !s_en_th.exempt_script and !s_en_th.strict_thai and !s_en_th.tech_thai);
++    try t.expectEqual(@as(u8, 0), tg.step(&s_en_th, 13)); // English token -> no guard
++    try t.expect(!s_en_th.foreign_guard);
++    const m_th1 = tg.step(&s_en_th, 3); // 1st Thai token -> glued only, count=1
++    try t.expect(!s_en_th.foreign_guard and (m_th1 & mask_foreign_script) == 0 and (m_th1 & mask_glued) != 0);
++    const m_th2 = tg.step(&s_en_th, 4); // 2nd Thai token -> dynamic foreign_guard ON
++    try t.expect(s_en_th.foreign_guard and (m_th2 & mask_foreign_script) != 0);
++    try t.expectEqual(@as(u8, 0), tg.step(&s_en_th, 27)); // <tool_call> pauses guard
++    try t.expectEqual(@as(u8, 0), tg.step(&s_en_th, 3));
++    const m_resume = tg.step(&s_en_th, 28); // </tool_call> resumes foreign_guard
++    try t.expect((m_resume & mask_foreign_script) != 0);
++
++    // 6. Prompt with only <tool_response> user turns -> falls back to dynamic Thai detection cleanly
++    var s_only_tool = tg.initStream(&.{ 25, 1, 2, 30, 14, 18, 26, 29 });
++    try t.expect(!s_only_tool.foreign_guard and !s_only_tool.exempt_script);
++    _ = tg.step(&s_only_tool, 3);
++    const m_ot2 = tg.step(&s_only_tool, 4);
++    try t.expect(s_only_tool.foreign_guard and (m_ot2 & mask_foreign_script) != 0);
++}
++
++test "thai_guard: long tool_response skip and long user span head/tail scan" {
++    const t = std.testing;
++    const a = t.allocator;
++    const mini =
++        \\{"model":{"type":"BPE","vocab":{
++        \\"user":1,"Ċ":2,"à¸Ļà¸³":3,"ĠThe":14,"ĠCUDA":15,"ä¸²":18
++        \\}},"added_tokens":[
++        \\{"id":25,"content":"<|im_start|>"},
++        \\{"id":26,"content":"<|im_end|>"},
++        \\{"id":29,"content":"</think>"},
++        \\{"id":30,"content":"<tool_response>"}
++        \\]}
++    ;
++    var loaded = try ThaiGuard.loadFromJson(a, mini, 32, .{});
++    defer loaded.guard.deinit();
++    defer a.free(loaded.tables);
++    const tg = &loaded.guard;
++
++    // 1. Real Thai user turn buried >5000 tokens behind a huge English <tool_response>
++    var p1: std.ArrayList(u32) = .empty;
++    defer p1.deinit(a);
++    try p1.appendSlice(a, &.{ 25, 1, 2, 3, 26, 25, 1, 2, 30, 2 });
++    for (0..5000) |_| try p1.append(a, 14);
++    try p1.appendSlice(a, &.{ 26, 29 });
++    const s1 = tg.initStream(p1.items);
++    try t.expect(s1.foreign_guard and s1.tech_thai and !s1.strict_thai and !s1.exempt_script);
++
++    // 2. 5000-token user turn with Thai instruction at the head and English body
++    var p2: std.ArrayList(u32) = .empty;
++    defer p2.deinit(a);
++    try p2.appendSlice(a, &.{ 25, 1, 2, 3 });
++    for (0..5000) |_| try p2.append(a, 14);
++    try p2.appendSlice(a, &.{ 26, 29 });
++    const s2 = tg.initStream(p2.items);
++    try t.expect(s2.foreign_guard and !s2.strict_thai and !s2.exempt_script);
 +}

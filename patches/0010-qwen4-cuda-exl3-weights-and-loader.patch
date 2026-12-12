@@ -1,17 +1,17 @@
-# Qwen4 EXL3 sharded multi-GPU loader and W8A16/BF16 weight conversion
+# Qwen4 EXL3 sharded multi-GPU loader, compact rank-0 VRAM, and balanced P2P KV
 #
 # Modified by palmfuture, 2026
 # License: Original additions/modifications under Apache-2.0 (see LICENSE);
 #          upstream TensorFold context retains Apache-2.0 / pre-0.6.0 MIT (see NOTICE and THIRD_PARTY_NOTICES/).
 # Base: ashhart/TensorFold @ d0a52a25
-# Scope: Implements per-GPU SPLIT expert sharding, W8A16/BF16 dense conversion, and rank-0 duplicate dense weight elimination.
+# Scope: Implements per-GPU SPLIT expert sharding, W8A16/BF16 dense conversion, compact rank-0 lm_head/HC slabs (TF_QWEN4_COMPACT_R0_VRAM), balanced P2P KV allocation (TF_QWEN4_P2P_KV_BALANCED), and rank-0 duplicate dense weight elimination.
 # Files (1): zig/src/families/qwen4/cuda_exl3.zig
 
 diff --git a/zig/src/families/qwen4/cuda_exl3.zig b/zig/src/families/qwen4/cuda_exl3.zig
-index c0e337b8..c6b09ba3 100644
+index c0e337b8..872bde2e 100644
 --- a/zig/src/families/qwen4/cuda_exl3.zig
 +++ b/zig/src/families/qwen4/cuda_exl3.zig
-@@ -1,25 +1,276 @@
+@@ -1,25 +1,278 @@
 -//! Native EXL3 projections and routed experts for the text model.
 +//! Native EXL3 projections, routed experts, MTP experts, and sharded lm_head (1..8 GPU P2P on CUDA).
  const std = @import("std");
@@ -255,12 +255,14 @@ index c0e337b8..c6b09ba3 100644
 +        w8_gemm_tc_m16: ?C.Function = null,
 +        w8_ptrs: std.AutoHashMapUnmanaged(u64, W8Entry) = .empty,
 +        mtp_w8_buf: ?C.DeviceBuffer = null,
++        hc_w8_slab: ?C.DeviceBuffer = null,
 +        hc_w8_scales: ?C.DeviceBuffer = null,
 +        argmax_shard_fn: ?C.Function = null,
 +        argmax_merge_fn: ?C.Function = null,
 +        head_am_vals: ?C.DeviceBuffer = null,
 +        head_am_ids: ?C.DeviceBuffer = null,
 +        local_head_w8_ptr: u64 = 0,
++        local_head_w8_buf: ?C.DeviceBuffer = null,
 +        local_head_w8_scales: ?C.DeviceBuffer = null,
 +        head_stage: ?C.DeviceBuffer = null,
 +        peer_partials: ?C.DeviceBuffer = null,
@@ -290,7 +292,7 @@ index c0e337b8..c6b09ba3 100644
  
          const SlabSim = struct {
              total: usize = 0,
-@@ -41,34 +292,110 @@ pub fn Weights(comptime C: type) type {
+@@ -41,34 +294,110 @@ pub fn Weights(comptime C: type) type {
              }
          };
  
@@ -423,7 +425,7 @@ index c0e337b8..c6b09ba3 100644
          fn cudaCodebook(cb: shape.Codebook) C.exl3.Codebook {
              return switch (cb) {
                  .inst3 => .inst3,
-@@ -77,61 +404,672 @@ pub fn Weights(comptime C: type) type {
+@@ -77,61 +406,706 @@ pub fn Weights(comptime C: type) type {
              };
          }
  
@@ -716,8 +718,17 @@ index c0e337b8..c6b09ba3 100644
 -                if (matrix.exl3_halves != 0) try dense.reserve(g.backend.stream, weight(matrix.*));
 +
 +            var local_head_w8_ptr: u64 = 0;
++            var local_head_w8_buf: ?C.DeviceBuffer = null;
++            errdefer if (local_head_w8_buf) |*b| b.free();
 +            var local_head_w8_scales: ?C.DeviceBuffer = null;
 +            errdefer if (local_head_w8_scales) |*b| b.free();
++            const compact_r0 = blk_cr0: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_COMPACT_R0_VRAM")) |raw| {
++                    if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_cr0 false;
++                }
++                break :blk_cr0 true;
++            };
 +            if (ep.dense_w8 and head_sharded and w8_gemv_fn != null and (head_shard_n & 3) == 0 and (c.hidden & 15) == 0) {
 +                const fill_eye_fn = g.projection.?.module.function("tf_qwen4_fill_eye_bf16") catch null;
 +                const quant_w8_fn = g.projection.?.module.function("tf_qwen4_quant_w8_transpose") catch null;
@@ -733,6 +744,12 @@ index c0e337b8..c6b09ba3 100644
 +                            defer wt_buf.free();
 +                            var sc_buf = try C.DeviceBuffer.alloc(driver, head_shard_n * 2);
 +                            errdefer sc_buf.free();
++                            var compact_buf: ?C.DeviceBuffer = if (compact_r0)
++                                (C.DeviceBuffer.alloc(driver, align256(head_shard_n * mk)) catch null)
++                            else
++                                null;
++                            errdefer if (compact_buf) |*b| b.free();
++                            const dst_w_ptr = if (compact_buf) |b| b.ptr else m.weight.ptr;
 +                            const w0 = try weight(m.*).columns(0, @intCast(head_shard_n));
 +                            var k0: usize = 0;
 +                            while (k0 < mk) : (k0 += 128) {
@@ -747,15 +764,16 @@ index c0e337b8..c6b09ba3 100644
 +                            }
 +                            var qa: C.Args = .{};
 +                            qa.add(wt_buf.ptr);
-+                            qa.add(m.weight.ptr);
++                            qa.add(dst_w_ptr);
 +                            qa.add(sc_buf.ptr);
 +                            qa.add(@as(c_int, @intCast(head_shard_n)));
 +                            qa.add(@as(c_int, @intCast(mk)));
 +                            try C.launch.launch(quant_w8_fn.?, .{ .grid = .{ .x = @intCast(head_shard_n) }, .block = .{ .x = 256 } }, g.backend.stream, &qa);
 +                            try g.backend.stream.synchronize();
-+                            local_head_w8_ptr = m.weight.ptr;
++                            local_head_w8_ptr = dst_w_ptr;
++                            local_head_w8_buf = compact_buf;
 +                            local_head_w8_scales = sc_buf;
-+                            std.log.info("qwen4-exl3: de-trellised primary lm_head shard ({d}x{d}) in-place to W8A16 INT8", .{ head_shard_n, mk });
++                            std.log.info("qwen4-exl3: de-trellised primary lm_head shard ({d}x{d}) {s} to W8A16 INT8", .{ head_shard_n, mk, if (local_head_w8_buf != null) "compact" else "in-place" });
 +                            break;
 +                        }
 +                    }
@@ -1028,6 +1046,7 @@ index c0e337b8..c6b09ba3 100644
 +                .head_am_vals = head_am_vals,
 +                .head_am_ids = head_am_ids,
 +                .local_head_w8_ptr = local_head_w8_ptr,
++                .local_head_w8_buf = local_head_w8_buf,
 +                .local_head_w8_scales = local_head_w8_scales,
 +                .head_stage = head_stage,
 +                .peer_partials = peer_partials,
@@ -1065,6 +1084,7 @@ index c0e337b8..c6b09ba3 100644
 +            if (s.head_am_vals) |*b| b.free();
 +            if (s.peer_partials) |*b| b.free();
 +            if (s.head_stage) |*b| b.free();
++            if (s.local_head_w8_buf) |*b| b.free();
 +            if (s.local_head_w8_scales) |*b| b.free();
 +            if (s.local_head_out) |*b| b.free();
 +            if (s.local_ids) |*b| b.free();
@@ -1075,6 +1095,7 @@ index c0e337b8..c6b09ba3 100644
 +            if (s.layers.len > 0) s.a.free(s.layers);
 +            if (s.plan_mod) |*m| m.unload();
 +            if (s.experts) |*e| e.unload();
++            if (s.hc_w8_slab) |*b| b.free();
 +            if (s.hc_w8_scales) |*b| b.free();
 +            if (s.mtp_w8_buf) |*b| b.free();
 +            s.w8_ptrs.deinit(s.a);
@@ -1086,14 +1107,29 @@ index c0e337b8..c6b09ba3 100644
 +            _ = s.w8_ptrs.remove(ptr);
 +        }
 +
++        pub fn hasCompactHeadW8(s: *const Self) bool {
++            return s.head_sharded and s.peers.len > 0 and s.local_head_w8_buf != null and s.local_head_w8_ptr != 0;
++        }
++
++        pub fn hasCompactHcW8(s: *const Self) bool {
++            return s.hc_w8_slab != null;
++        }
++
 +        pub fn allocKv(s: *Self, len: usize) !C.DeviceBuffer {
 +            const p0 = s.primary_ctx orelse return error.Qwen4DeviceContext;
 +            const driver = p0.d;
++            const balanced = blk_bal: {
++                const proc = @import("sys").environment.Process{};
++                if (proc.get("TF_QWEN4_P2P_KV_BALANCED")) |raw| {
++                    if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_bal false;
++                }
++                break :blk_bal true;
++            };
 +            var best_idx: i32 = -1;
 +            var best_free: usize = 0;
 +            try p0.makeCurrent();
 +            if (p0.memInfo()) |mi| {
-+                const p0_res: usize = if (s.peers.len <= 1) (1200 << 20) else (2000 << 20);
++                const p0_res: usize = if (balanced) (256 << 20) else if (s.peers.len <= 1) (1200 << 20) else (2000 << 20);
 +                best_free = mi.free -| p0_res;
 +            } else |_| {}
 +            for (s.peers, 0..) |*peer, idx| {
@@ -1126,7 +1162,7 @@ index c0e337b8..c6b09ba3 100644
          fn weight(matrix: anytype) C.exl3.Weight {
              const n: usize = @intCast(matrix.params.n);
              const k: usize = @intCast(matrix.params.k);
-@@ -139,19 +1077,773 @@ pub fn Weights(comptime C: type) type {
+@@ -139,19 +1113,820 @@ pub fn Weights(comptime C: type) type {
              return .{ .trellis = matrix.weight.ptr, .suh = matrix.scales.ptr, .svh = matrix.biases.ptr, .k = @intCast(k), .n = @intCast(n), .halves = matrix.exl3_halves, .codebook = cudaCodebook(matrix.exl3_codebook), .stride_k = strides.k, .stride_nb = strides.nb };
          }
  
@@ -1198,7 +1234,14 @@ index c0e337b8..c6b09ba3 100644
 +            const driver = p0.d;
 +            const stream = g.backend.stream;
 +
++            const compact_r0 = blk_cr0: {
++                if (proc.get("TF_QWEN4_COMPACT_R0_VRAM")) |raw| {
++                    if (std.mem.eql(u8, std.mem.trim(u8, raw, " \t\r\n"), "0")) break :blk_cr0 false;
++                }
++                break :blk_cr0 true;
++            };
 +            var total_n: usize = 0;
++            var total_nk: usize = 0;
 +            var max_nk: usize = 0;
 +            for (model.layers) |layer| {
 +                inline for (.{ layer.attention, layer.mlp }) |hc| {
@@ -1210,6 +1253,7 @@ index c0e337b8..c6b09ba3 100644
 +                            (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
 +                        {
 +                            total_n += mn;
++                            total_nk += align256(mn * mk);
 +                            if (mn * mk > max_nk) max_nk = mn * mk;
 +                        }
 +                    }
@@ -1223,6 +1267,7 @@ index c0e337b8..c6b09ba3 100644
 +                    (m.weight.ptr & 15) == 0 and m.weight.len >= mn * mk * 2 and !s.w8_ptrs.contains(m.weight.ptr))
 +                {
 +                    total_n += mn;
++                    total_nk += align256(mn * mk);
 +                    if (mn * mk > max_nk) max_nk = mn * mk;
 +                }
 +            }
@@ -1230,11 +1275,20 @@ index c0e337b8..c6b09ba3 100644
 +
 +            var sc_buf = C.DeviceBuffer.alloc(driver, total_n * 2) catch return;
 +            errdefer sc_buf.free();
-+            var tmp_w8 = C.DeviceBuffer.alloc(driver, max_nk) catch return;
-+            defer tmp_w8.free();
++            var w8_slab: ?C.DeviceBuffer = if (compact_r0)
++                (C.DeviceBuffer.alloc(driver, total_nk) catch null)
++            else
++                null;
++            errdefer if (w8_slab) |*b| b.free();
++            var tmp_w8: ?C.DeviceBuffer = if (w8_slab == null)
++                (C.DeviceBuffer.alloc(driver, max_nk) catch return)
++            else
++                null;
++            defer if (tmp_w8) |*b| b.free();
 +
 +            var converted: usize = 0;
 +            var sc_off: usize = 0;
++            var w_off: usize = 0;
 +            for (model.layers) |layer| {
 +                inline for (.{ layer.attention, layer.mlp }) |hc| {
 +                    inline for (.{ hc.down, hc.up }) |m| {
@@ -1246,16 +1300,30 @@ index c0e337b8..c6b09ba3 100644
 +                        {
 +                            const dst_s = sc_buf.ptr + sc_off * 2;
 +                            sc_off += mn;
-+                            var qa: C.Args = .{};
-+                            qa.add(m.weight.ptr);
-+                            qa.add(tmp_w8.ptr);
-+                            qa.add(dst_s);
-+                            qa.add(@as(c_int, @intCast(mn)));
-+                            qa.add(@as(c_int, @intCast(mk)));
-+                            qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
-+                            try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
-+                            try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
-+                            try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                            if (w8_slab) |slab_buf| {
++                                const dst_w = slab_buf.ptr + w_off;
++                                w_off += align256(mn * mk);
++                                var qa: C.Args = .{};
++                                qa.add(m.weight.ptr);
++                                qa.add(dst_w);
++                                qa.add(dst_s);
++                                qa.add(@as(c_int, @intCast(mn)));
++                                qa.add(@as(c_int, @intCast(mk)));
++                                qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                                try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                                try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = dst_w, .s = dst_s });
++                            } else {
++                                var qa: C.Args = .{};
++                                qa.add(m.weight.ptr);
++                                qa.add(tmp_w8.?.ptr);
++                                qa.add(dst_s);
++                                qa.add(@as(c_int, @intCast(mn)));
++                                qa.add(@as(c_int, @intCast(mk)));
++                                qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                                try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                                try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.?.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
++                                try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                            }
 +                            converted += 1;
 +                        }
 +                    }
@@ -1270,22 +1338,37 @@ index c0e337b8..c6b09ba3 100644
 +                {
 +                    const dst_s = sc_buf.ptr + sc_off * 2;
 +                    sc_off += mn;
-+                    var qa: C.Args = .{};
-+                    qa.add(m.weight.ptr);
-+                    qa.add(tmp_w8.ptr);
-+                    qa.add(dst_s);
-+                    qa.add(@as(c_int, @intCast(mn)));
-+                    qa.add(@as(c_int, @intCast(mk)));
-+                    qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
-+                    try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
-+                    try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
-+                    try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                    if (w8_slab) |slab_buf| {
++                        const dst_w = slab_buf.ptr + w_off;
++                        w_off += align256(mn * mk);
++                        var qa: C.Args = .{};
++                        qa.add(m.weight.ptr);
++                        qa.add(dst_w);
++                        qa.add(dst_s);
++                        qa.add(@as(c_int, @intCast(mn)));
++                        qa.add(@as(c_int, @intCast(mk)));
++                        qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                        try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                        try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = dst_w, .s = dst_s });
++                    } else {
++                        var qa: C.Args = .{};
++                        qa.add(m.weight.ptr);
++                        qa.add(tmp_w8.?.ptr);
++                        qa.add(dst_s);
++                        qa.add(@as(c_int, @intCast(mn)));
++                        qa.add(@as(c_int, @intCast(mk)));
++                        qa.add(@as(c_int, @intFromBool(m.params.format == .f16)));
++                        try C.launch.launch(quant_fn, .{ .grid = .{ .x = @intCast(mn) }, .block = .{ .x = 256 } }, stream, &qa);
++                        try driver.check(driver.api.cuMemcpyDtoDAsync_v2(m.weight.ptr, tmp_w8.?.ptr, mn * mk, stream.handle), "cuMemcpyDtoDAsync_hcw8");
++                        try s.w8_ptrs.put(s.a, m.weight.ptr, .{ .w = m.weight.ptr, .s = dst_s });
++                    }
 +                    converted += 1;
 +                }
 +            }
 +            try stream.synchronize();
++            s.hc_w8_slab = w8_slab;
 +            s.hc_w8_scales = sc_buf;
-+            std.log.info("qwen4-exl3: quantized {d} HC matrices in-place to W8A16 INT8 ({d} KiB scales)", .{ converted, (sc_off * 2) >> 10 });
++            std.log.info("qwen4-exl3: quantized {d} HC matrices {s} to W8A16 INT8 ({d} MiB slab, {d} KiB scales)", .{ converted, if (w8_slab != null) "compact" else "in-place", (if (w8_slab != null) w_off else 0) >> 20, (sc_off * 2) >> 10 });
 +        }
 +
 +        pub fn headArgmax(s: *Self, stream: C.Stream, x: anytype, out_u32: anytype) !bool {
