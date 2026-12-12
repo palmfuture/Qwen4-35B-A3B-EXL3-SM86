@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared configuration for Qwen4-35B-A3B-EXL3-SM86 (v1.1, patched TensorFold for sm_86, 2 or 4 GPUs).
+# Shared configuration for Qwen4-35B-A3B-EXL3-SM86 (v1.2, patched TensorFold for sm_86, 2 or 4 GPUs).
 # Override via environment variables or a local .env file (CLI env vars always win over .env).
 _ENV_FILE="$(dirname "${BASH_SOURCE[0]}")/../.env"
 if [[ -f "$_ENV_FILE" ]]; then

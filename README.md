@@ -1,16 +1,17 @@
-# Qwen4-35B-A3B-EXL3-SM86 (`v1.1`)
+# Qwen4-35B-A3B-EXL3-SM86 (`v1.2`)
 
 Reproducible recipe, scripts, and engine patch for serving **EXL3-quantized Qwen4-35B-A3B** (`3.5 bpw` and `4.0 bpw`, with BF16 PLE and 2026-12-07 MTP weights) on **2x or 4x NVIDIA GeForce RTX 3060 12 GB (`sm_86`)** using a patched native [TensorFold](https://github.com/ashhart/TensorFold) (`d0a52a25`) engine.
 
 > **Unofficial community build** — not affiliated with Qwen / Alibaba, TensorFold, turboderp / ExLlamaV3, MiaAI-Lab, or NVIDIA. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and [`CREDITS.md`](CREDITS.md) for full upstream attributions and license terms.
 
-## Highlights (`v1.1`)
+## Highlights (`v1.2`)
 
 - **Real Multi-GPU TP4 / TP2 + EP on Ampere (`sm_86`):** Shards Gated DeltaNet (GDN), Qwen Sparse Attention (QSA), shared experts, routed experts (tunable per-GPU `SPLIT`), and `lm_head` across 2 or 4 cards in a single native process with Multi-GPU CUDA Graphs.
 - **Shared Paged NVFP4 KV Pool + Unified P2P Index Pool (`core.kv_pool`, `ptok=256`):** Compact rank-0 `lm_head`/HC slabs (`TF_QWEN4_COMPACT_R0_VRAM=1`, `SPLIT=28,76,76,76`) + 4-GPU Unified P2P `idx` pool (`TF_QWEN4_UNIFIED_IDX=1`) expand `4.0 bpw` + Vision KV capacity from **`870.1K` -> `1,202,944` tokens (`+38.2%`, `4,699` pages)** with 4-GPU VRAM symmetry within `28 MiB` (`828/800/800/820 MiB` free), while supporting `64K x 4` / `32K x 2` on 2x RTX 3060.
 - **Zero-Copy Paged + Vision Prefix Cache (`PROMPT_CACHE_GIB=8` on 4 cards) & SRPT Scheduling:** Doubles Host-RAM prefix cache capacity (`~124` states, zero swap) and uses `TENSORFOLD_PREFILL_ORDER=srpt` to keep active decode at **`85.63 tok/s` (`5.34x`)** during concurrent `40K` uncached prefills.
 - **Native Qwen4 CUDA Vision (`VISION=1`, up to `48` images/request):** Runs `model.visual.*` natively on GPU 0 with per-image `capPatches`, single-image GPU staging + Host-RAM per-slot rows (`0.95 GiB` GPU 0 total for `48 images × 512 tok/img`, `fixed` share, `128 MiB` image / `192 MiB` HTTP body caps), CUDA 3D M-RoPE (`[11, 11, 10]`), CUDA Graph decode (`rope_delta`), and multi-turn Vision Prefix Cache.
 - **Distributed Local QSA Index Scoring & Adaptive MTP (`k=1..5`):** `TF_QWEN4_DIST_QSA=1` scores each GPU's local `idx` pages in parallel with `cp.async` (`4x` VRAM bandwidth) and uses Gather-to-R0 packed broadcast (`15–18 MiB/layer`), boosting **`490K` 3-needle prefill from `2,279.3` -> `2,603.3 tok/s` (`+14.2%`, `-26.7s`, bit-exact parity)** with all 4 GPUs balanced at `92–96%`. Adaptive MTP `k=1..5` (`TF_QWEN4_MTP_ADAPTIVE_CAPS=5,4,3,3`) + batched GPU sampling (`TF_QWEN4_BATCH_SAMPLE=1`) + `64K` graph buckets (`TF_QWEN4_GRAPH_BKT_STEP=65536`) push `code 1s` to **`181.9 tok/s` (peak `185.2`)** and `8s` decode up **`+7–8%`**.
+- **v1.2 Long-Context Decode & Sync Hardening:** Adds bank-conflict-free `float4` shared-memory QSA decode kernel (`fn_qsa_scores_local_f4`, `39` regs, `0` spill, default ON via `TF_QWEN4_QSA_DECODE_F4=1`), lifts `fn_qsa_merge_topk` / `fn_qsa_merge_topk_pack` occupancy from `1 -> 3 CTA/SM` (`512` threads), makes Gather-to-R0 `r0_pack` synchronization self-contained across segments and layers (`ev_kv2` overlapped with Phase 3, `0` overhead / `0 B` VRAM), and hardens `cuda_draw.zig` with `meta_rows = rows + streams` + explicit `error.Qwen4DrawShape`. Verified **100% bit-exact** (`0/2048` kernel bit diff, identical greedy `text_sha` at `8K/32K/128K`), giving **`+3.2%`** at `155K` 1-stream decode (`109.09 -> 112.59 tok/s`) and **`-4.2% ms/round`** at `155K` 4-stream decode on top of `DIST_QSA=1`'s **`2.46x`** (`45.95 -> 112.87 tok/s`) long-context gain.
 - **Native `ThaiGuardV2.3` (`THAI_GUARD=1`):** Optional CUDA logits-penalty kernel (MTP-exact, CUDA Graph safe, `<tool_call>`/`<tool_response>`-safe) that eliminates CJK/foreign-script and Thai-glued-Latin leaks on Thai prompts and multi-step agent/tool loops (with dynamic Thai-output activation) while leaving Chinese/multilingual prompts untouched.
 
 ---
@@ -73,6 +74,31 @@ DRY_RUN=1 ./start.sh
 Copy `.env.example` to `.env` to persist custom settings (such as `PORT`, `SERVED_NAME`, `MODEL_DIR`, `VISION`, `THAI_GUARD`, or `PROMPT_CACHE_GIB`). CLI environment overrides (e.g. `RANKS=2 BPW=4.0 ./start.sh`) always take precedence over `.env`.
 
 > **Security note (LAN / remote access):** The server binds to `127.0.0.1` by default (`HOST=127.0.0.1`) with `--metrics-open` disabled. Before exposing the API on a LAN with `HOST=0.0.0.0`, set `TENSORFOLD_API_KEY=<secret>` (or `TENSORFOLD_API_KEY_FILE=/path/to/keys.txt`) so requests require `Authorization: Bearer ...` authentication. The raised `192 MiB` HTTP body cap applies only to chat/multimodal routes when `--vision` is active; all other routes remain capped at `32 MiB` (or `64 KiB` for bodyless routes).
+
+---
+
+## Measured Benchmarks (`v1.2` Long-Context Decode & Ablations, 4x RTX 3060 `sm_86`)
+
+Measured on `4x RTX 3060 12 GB` (`4.0 bpw`, `SPLIT=28,76,76,76`, `UNIFIED_IDX=1`, `VISION=1`, `THAI_GUARD=1`, `PROMPT_CACHE_GIB=8`, `MTP k=1..5`, `temperature=0.0` greedy parity check):
+
+### Long-Context Decode (`DIST_QSA=0` vs `DIST_QSA=1`)
+
+| Context (Actual Tok) | Streams | `DIST_QSA=0` TTFT | `DIST_QSA=1` TTFT | `DIST_QSA=0` Decode | `DIST_QSA=1` Decode | Speedup | Greedy `text_sha` |
+|---|---:|---:|---:|---:|---:|---|---|
+| `8K` (`9,755`) | `1s` | `3.85 s` | `3.94 s` | `114.29 tok/s` | **`121.57 tok/s`** | **`+6.4%`** | Exact match |
+| `32K` (`38,797`) | `1s` | `13.95 s` | `13.67 s` | `94.70 tok/s` | **`125.55 tok/s`** | **`+32.6%`** | Exact match |
+| `32K` (`38,798`) | `4s` | `1.76 s` | `1.57 s` | `98.56 tok/s` | **`132.50 tok/s`** | **`+34.4%`** | — |
+| `128K` (`154,959`) | `1s` | `72.09 s` | **`56.05 s`** (`+28.6%`) | `45.95 tok/s` | **`112.87 tok/s`** | **`2.46x` (`+145.6%`)** | Exact match |
+| `128K` (`154,960`) | `4s` | `3.05 s` | `4.28 s` | `45.52 tok/s` | **`97.36 tok/s`** | **`2.14x` (`+113.9%`)** | — |
+
+### `v1.2` `fn_qsa_scores_local_f4` Decode Kernel (`DIST_QSA=1`, 100% Bit-Exact)
+
+| Kernel (`TOPK=1024`) | `8K 1s` (`ms/r`) | `32K 1s` (`ms/r`) | `128K 1s` (`ms/r`) | `128K 4s` (`ms/r`) | Unit Test Bit-Diff |
+|---|---:|---:|---:|---:|---|
+| `v1.1` (`fn_qsa_scores_local`, `48` regs) | `117.87` (`18.18`) | `126.61` (`14.59`) | `109.09` (`16.57`) | `171.53` (`11.54`) | Reference |
+| **`v1.2` (`fn_qsa_scores_local_f4`, `39` regs)** | `117.33` (`18.26`) | `126.70` (`14.59`) | **`112.59` (`16.06`, `+3.2%`)** | `168.16` (**`11.06`, `-4.2% ms/r`**) | **`0 / 2,048` (`max=0.0`)** |
+
+- `SPLIT` sweep (`24..29` experts on GPU 0) confirmed `SPLIT=28,76,76,76` maximizes KV pool (`4,699` pages / `1.203M` tok) with balanced VRAM (`828/800/800/820 MiB`) and highest `8K`/`32K` `1s` decode; `490K` 3-needle prefill stays at `2,613 tok/s` (`3/3` hits) with `0%` overhead from the self-contained cross-layer `ev_kv2` barrier.
 
 ---
 
